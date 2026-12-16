@@ -39,9 +39,9 @@ more).
 - stepMultiplierPercent: 100
   $name: Scroll speed (%)
   $description: Overall scroll distance multiplier per wheel notch (100 = standard Windows distance) (default = 100)
-- smoothness: 45
+- smoothness: 65
   $name: Glide smoothness (10-100)
-  $description: Higher values produce a longer, silkier momentum glide; lower values stop faster (default = 45)
+  $description: Higher values produce a longer, silkier momentum glide; lower values stop faster (default = 65)
 - acceleration: 65
   $name: Flick acceleration (0-100)
   $description: Extra speed boost when spinning the wheel rapidly (0 = constant distance per notch) (default = 65)
@@ -60,9 +60,9 @@ more).
 - disableInFullscreen: true
   $name: Disable in fullscreen apps and games
   $description: Automatically pass through raw wheel input in exclusive/borderless fullscreen apps, games, and presentations (default = on)
-- excludedApps: ""
+- excludedApps: "excel.exe, notepad.exe"
   $name: Excluded applications
-  $description: Comma-separated executable names to bypass (e.g. cs2.exe, valorant.exe, blender.exe)
+  $description: Comma-separated executable names to bypass (e.g. excel.exe, notepad.exe, cs2.exe, valorant.exe)
 */
 // ==/WindhawkModSettings==
 
@@ -93,7 +93,7 @@ namespace {
 
 struct ModSettings {
     int stepMultiplierPercent = 100;
-    int smoothness = 45;
+    int smoothness = 65;
     int acceleration = 65;
     bool reverseVertical = false;
     bool reverseHorizontal = false;
@@ -155,7 +155,7 @@ ModSettings LoadModSettings() {
     ModSettings s;
     s.stepMultiplierPercent =
         ClampIntSetting(L"stepMultiplierPercent", 100, 25, 400);
-    s.smoothness = ClampIntSetting(L"smoothness", 45, 10, 100);
+    s.smoothness = ClampIntSetting(L"smoothness", 65, 10, 100);
     s.acceleration =
         std::clamp(Wh_GetIntSetting(L"acceleration"), 0, 100);
     s.reverseVertical = Wh_GetIntSetting(L"reverseVertical") != 0;
@@ -191,6 +191,9 @@ bool IsCurrentProcessElevated() {
 bool IsCursorClipped() {
     RECT clip{};
     if (!GetClipCursor(&clip)) {
+        return false;
+    }
+    if (clip.right <= clip.left || clip.bottom <= clip.top) {
         return false;
     }
     const int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
@@ -245,6 +248,10 @@ bool IsDesktopOrScrollableFullscreenApp(const std::wstring& exeLower,
 }
 
 bool IsWindowBorderlessFullscreen(HWND root) {
+    const LONG style = GetWindowLongW(root, GWL_STYLE);
+    if ((style & WS_CAPTION) == WS_CAPTION) {
+        return false;
+    }
     RECT rc{};
     if (!GetWindowRect(root, &rc)) {
         return false;
@@ -318,9 +325,18 @@ bool InspectWindowBypass(
             }
 
             if (!bypass && checkFullscreenAndGames &&
-                IsWindowBorderlessFullscreen(root) &&
                 !IsDesktopOrScrollableFullscreenApp(exeName, cls)) {
-                bypass = true;
+                if (IsWindowBorderlessFullscreen(root)) {
+                    bypass = true;
+                } else if (root == GetForegroundWindow()) {
+                    QUERY_USER_NOTIFICATION_STATE state{};
+                    if (SUCCEEDED(SHQueryUserNotificationState(&state)) &&
+                        (state == QUNS_BUSY ||
+                         state == QUNS_RUNNING_D3D_FULL_SCREEN ||
+                         state == QUNS_PRESENTATION_MODE)) {
+                        bypass = true;
+                    }
+                }
             }
         }
     }
@@ -342,8 +358,8 @@ LONGLONG QueryMonitorFrameInterval100nsAtPoint(POINT pt) {
             hz = static_cast<int>(dm.dmDisplayFrequency);
         }
     }
-    // Cap emission rate at 120 Hz to avoid saturating Chromium/app UI threads on 144-360 Hz displays
-    hz = std::clamp(hz, 30, 120);
+    // Match the monitor's native refresh rate (supports 60, 120, 144, 240, up to 360 Hz)
+    hz = std::clamp(hz, 30, 360);
     return 10'000'000LL / hz;
 }
 
@@ -408,8 +424,8 @@ class SmoothScrollController {
     HANDLE TimerHandle() const { return timer_; }
 
     // Called from LowLevelMouseProc on the dedicated hook thread.
-    // Uses only fast user32/kernel32 calls (< 0.01 ms on cache miss) and reads
-    // fullscreen state updated asynchronously by the physics thread.
+    // Evaluates bypass per hovered root window so alt-tabbing or closing a
+    // fullscreen game immediately restores smooth scrolling in other apps.
     bool ShouldBypassHook(POINT pt) {
         const ModSettingsSnapshot snap = LoadHookSnapshot();
         if (snap.zoomPassthrough &&
@@ -418,9 +434,7 @@ class SmoothScrollController {
             return true;
         }
 
-        if (snap.disableInFullscreen &&
-            (fullscreenBypass_.load(std::memory_order_relaxed) ||
-             IsCursorClipped())) {
+        if (snap.disableInFullscreen && IsCursorClipped()) {
             return true;
         }
 
@@ -458,24 +472,6 @@ class SmoothScrollController {
         return shiftHorizontal_.load(std::memory_order_relaxed);
     }
 
-    void RefreshFullscreenState() {
-        if (!settings_.disableInFullscreen) {
-            fullscreenBypass_.store(false, std::memory_order_relaxed);
-            return;
-        }
-        const ULONGLONG now = GetTickCount64();
-        if (now - lastFullscreenCheckMs_ < 250) {
-            return;
-        }
-        lastFullscreenCheckMs_ = now;
-        QUERY_USER_NOTIFICATION_STATE state{};
-        const bool fs = SUCCEEDED(SHQueryUserNotificationState(&state)) &&
-                        (state == QUNS_BUSY ||
-                         state == QUNS_RUNNING_D3D_FULL_SCREEN ||
-                         state == QUNS_PRESENTATION_MODE);
-        fullscreenBypass_.store(fs, std::memory_order_relaxed);
-    }
-
     void SyncHookAtomics() {
         zoomPassthrough_.store(settings_.zoomPassthrough,
                                std::memory_order_relaxed);
@@ -500,8 +496,6 @@ class SmoothScrollController {
         ReleaseSRWLockExclusive(&settingsLock_);
         SyncHookAtomics();
         settingsGeneration_.fetch_add(1, std::memory_order_release);
-        lastFullscreenCheckMs_ = 0;
-        fullscreenBypass_.store(false, std::memory_order_relaxed);
         vertical_.Reset();
         horizontal_.Reset();
         StopTimer();
@@ -511,8 +505,6 @@ class SmoothScrollController {
         if (rawDelta == 0) {
             return;
         }
-
-        RefreshFullscreenState();
 
         const bool wasIdle = !animating_;
         if (wasIdle) {
@@ -623,9 +615,7 @@ class SmoothScrollController {
     std::atomic<bool> disableInFullscreen_{true};
     std::atomic<bool> shiftHorizontal_{true};
     std::atomic<bool> hasExcludedApps_{false};
-    std::atomic<bool> fullscreenBypass_{false};
     std::atomic<uint64_t> settingsGeneration_{0};
-    ULONGLONG lastFullscreenCheckMs_ = 0;
 
     HANDLE timer_ = nullptr;
     LARGE_INTEGER qpcFreq_{};
@@ -646,7 +636,7 @@ class SmoothScrollController {
     double DecayRatePerSecond() const {
         const double t =
             std::clamp((settings_.smoothness - 10) / 90.0, 0.0, 1.0);
-        // Smoothness 10 -> 42/s (~90 ms), 45 -> 29.6/s (~135 ms), 100 -> 10/s (~400 ms)
+        // Smoothness 10 -> 42/s (~90 ms), 65 -> 22.4/s (~180 ms), 100 -> 10/s (~400 ms)
         return 42.0 - t * 32.0;
     }
 
@@ -658,7 +648,7 @@ class SmoothScrollController {
         axis.remaining -= step;
         axis.emitCarry += step;
 
-        if (std::abs(axis.remaining) < 2.5) {
+        if (std::abs(axis.remaining) < 2.0) {
             axis.emitCarry += axis.remaining;
             axis.remaining = 0.0;
             const int finalSend = static_cast<int>(std::trunc(axis.emitCarry));
@@ -666,8 +656,8 @@ class SmoothScrollController {
             return finalSend;
         }
 
-        // Avoid emitting 1-2 unit sub-pixel noise while still gliding
-        if (std::abs(axis.emitCarry) < 3.0) {
+        // Emit on every frame once at least 1.5 delta units are accumulated
+        if (std::abs(axis.emitCarry) < 1.5) {
             return 0;
         }
 
@@ -740,6 +730,8 @@ HHOOK g_mouseHook = nullptr;
 bool g_hookInitOk = false;
 
 SmoothScrollController* g_controller = nullptr;
+SRWLOCK g_pendingSettingsLock = SRWLOCK_INIT;
+std::unique_ptr<ModSettings> g_pendingSettings;
 
 LRESULT CALLBACK LowLevelMouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
     if (nCode == HC_ACTION &&
@@ -800,8 +792,10 @@ LRESULT CALLBACK PhysicsWindowProc(HWND hwnd,
             return 0;
 
         case WM_APP_SETTINGS_CHANGED: {
-            std::unique_ptr<ModSettings> next(
-                reinterpret_cast<ModSettings*>(lParam));
+            std::unique_ptr<ModSettings> next;
+            AcquireSRWLockExclusive(&g_pendingSettingsLock);
+            next = std::move(g_pendingSettings);
+            ReleaseSRWLockExclusive(&g_pendingSettingsLock);
             if (g_controller && next) {
                 g_controller->OnSettingsChanged(*next);
             }
@@ -820,7 +814,9 @@ LRESULT CALLBACK PhysicsWindowProc(HWND hwnd,
 }
 
 DWORD WINAPI HookThreadProc(LPVOID) {
-    // Ensure a message queue exists before Signalling or SetWindowsHookEx
+    SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
+    // Ensure a message queue exists before signalling or SetWindowsHookEx
     MSG dummy{};
     PeekMessageW(&dummy, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
 
@@ -1006,11 +1002,11 @@ void WhTool_ModSettingsChanged() {
     if (!g_physicsHwnd) {
         return;
     }
-    auto* next = new ModSettings(LoadModSettings());
-    if (!PostMessageW(g_physicsHwnd, WM_APP_SETTINGS_CHANGED, 0,
-                      reinterpret_cast<LPARAM>(next))) {
-        delete next;
-    }
+    auto next = std::make_unique<ModSettings>(LoadModSettings());
+    AcquireSRWLockExclusive(&g_pendingSettingsLock);
+    g_pendingSettings = std::move(next);
+    ReleaseSRWLockExclusive(&g_pendingSettingsLock);
+    PostMessageW(g_physicsHwnd, WM_APP_SETTINGS_CHANGED, 0, 0);
 }
 
 void WhTool_ModUninit() {
@@ -1031,6 +1027,9 @@ void WhTool_ModUninit() {
         CloseHandle(g_physicsThread);
         g_physicsThread = nullptr;
     }
+    AcquireSRWLockExclusive(&g_pendingSettingsLock);
+    g_pendingSettings.reset();
+    ReleaseSRWLockExclusive(&g_pendingSettingsLock);
     Wh_Log(L"Smooth Scroll uninitialized");
 }
 

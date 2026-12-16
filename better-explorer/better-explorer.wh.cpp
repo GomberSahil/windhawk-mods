@@ -2381,6 +2381,7 @@ struct TabPresentation {
     std::vector<std::pair<PROPERTYKEY, int>> widths;
     std::vector<ExplorerColumn> lastVisible;
     std::array<int, 2> zoomHeight96{}; // [false] Details/List, [true] grid; zero follows settings.
+    std::array<double, 2> preciseZoomHeight96{};
 };
 static bool SameKey(const PROPERTYKEY& a, const PROPERTYKEY& b) {
     return SameProperty(a, b);
@@ -22182,7 +22183,8 @@ ItemMetrics TargetItemMetrics(const ViewState& state,int height96,double precise
     const int fontPercent = g_fontPercent.load();
     ICONMETRICSW iconMetrics{sizeof(iconMetrics)};
     const bool haveIconMetrics = state.gridView && SystemParametersInfoForDpi(
-        SPI_GETICONMETRICS, sizeof(iconMetrics), &iconMetrics, 0, dpi);
+        SPI_GETICONMETRICS, sizeof(iconMetrics), &iconMetrics, 0, dpi) &&
+        iconMetrics.lfFont.lfHeight != 0;
     const float caption = haveIconMetrics ? float(std::abs(iconMetrics.lfFont.lfHeight)) : float(Scale96(12, dpi));
     const float font = state.gridView ? caption * g_gridFontPercent.load() / 100.f : direct ? std::max(float(Scale96(7, dpi)), baseRow * fontPercent / 100.f) :
         static_cast<float>(std::max(Scale96(7, dpi), MulDiv(static_cast<int>(baseRow), fontPercent, 100)));
@@ -26897,12 +26899,19 @@ bool DrawTextRaster(ViewState& state, const std::wstring& text, IDWriteTextLayou
     // Reuse the shaping cache's LRU and accounting. There is no second cache
     // index, worker, cross-tab lock or all-directory sweep on a rendered frame.
     if (GlyphCacheBytes(state) + bytes > budget && cache.layouts.size() > 1) {
-        auto victim = cache.layouts.find(*cache.recent.back());
-        if (victim->second.rasterBytes) {
-            cache.rasterBytes -= victim->second.rasterBytes;
-            cache.recent.pop_back();
-            RetireTextLayout(state,std::move(victim->second));
-            cache.layouts.erase(victim);
+        auto it = cache.recent.end();
+        while (it != cache.recent.begin() &&
+               GlyphCacheBytes(state) + bytes > budget &&
+               cache.layouts.size() > 1) {
+            --it;
+            if (!*it) continue;
+            auto victim = cache.layouts.find(**it);
+            if (victim != cache.layouts.end() && victim->second.rasterBytes) {
+                cache.rasterBytes -= victim->second.rasterBytes;
+                it = cache.recent.erase(it);
+                RetireTextLayout(state, std::move(victim->second));
+                cache.layouts.erase(victim);
+            }
         }
     }
     if (GlyphCacheBytes(state) + bytes > budget) {
@@ -34011,7 +34020,8 @@ void Paint(ViewState& state) {
             });
             const bool visibleContent = primaryContent;
             state.presentationContentAccepted=visibleContent;
-            if (!state.presentationOnly && visibleContent && !state.directoryModePinned) {
+            if (!state.presentationOnly && visibleContent && !state.directoryModePinned &&
+                !state.optimisticStartedAt && !state.initialModePending) {
                 state.directoryModePinned=true;
                 PipelineEvent(*state.background,{.operation=L"view.mode.commit",.a=state.token,
                     .b=state.layoutNativeMode,.v={static_cast<double>(state.layoutIconSize),static_cast<double>(state.total)}});
@@ -41186,7 +41196,11 @@ bool ApplyViewLayout(ViewState& state, FolderViewMode requested, bool animate = 
     if (changed && (grid || state.gridView)) {
         state.preciseRowHeight96[1] = 0.;
         state.rowHeight96[1] = 0;
-        if (IsWindow(state.activeTabHost)) state.tabPresentations[state.activeTabHost].zoomHeight96[1] = 0;
+        if (IsWindow(state.activeTabHost)) {
+            auto& tab = state.tabPresentations[state.activeTabHost];
+            tab.zoomHeight96[1] = 0;
+            tab.preciseZoomHeight96[1] = 0.;
+        }
     }
     // Grid-to-grid icon size or mode changes, and list changes into or out of
     // Content's taller rows, zoom from the presented image exactly like
@@ -41917,7 +41931,9 @@ void StepViewMode(ViewState& state, int steps) {
 double MinZoomHeight96(ViewState& state) { return NativeIconGrid(state) ? 16. : 18.; }
 // The largest: list rows stop at 96; grid cells keep growing (no limit).
 double MaxZoomHeight96(ViewState& state) {
-    return state.gridView ? static_cast<double>(std::numeric_limits<int>::max()) : 96.;
+    if (!state.gridView || TileLayout(state)) return 96.;
+    if (g_zoomChangesView.load(std::memory_order_relaxed)) return 256.;
+    return static_cast<double>(std::numeric_limits<int>::max());
 }
 double ApplyRowHeight(ViewState& state, double requested96, const POINT* contact);
 ComPtr<IDCompositionAnimation> UiCompositionCurve(ViewState& state, float from, float to,
@@ -42102,8 +42118,11 @@ double ApplyRowHeight(ViewState& state, double requested96, const POINT* contact
         StopKeyboardSelectionAnimation(state);
         state.preciseRowHeight96[state.gridView] = bounded96;
         state.rowHeight96[state.gridView] = height96;
-        if (IsWindow(state.activeTabHost))
-            state.tabPresentations[state.activeTabHost].zoomHeight96[state.gridView] = height96;
+        if (IsWindow(state.activeTabHost)) {
+            auto& tab = state.tabPresentations[state.activeTabHost];
+            tab.zoomHeight96[state.gridView] = height96;
+            tab.preciseZoomHeight96[state.gridView] = bounded96;
+        }
         ApplyItemMetrics(state,metrics,1.f,packing);
         ReconcileColumnViewportAfterRowCount(state);
         if (MillerLayout(state)) {
@@ -42186,8 +42205,11 @@ void BeginAnimatedZoom(ViewState& state, int height96, const FolderViewMode* req
     if (height96 >= 0) {
         state.preciseRowHeight96[state.gridView] = 0.;
         state.rowHeight96[state.gridView] = height96;
-        if (IsWindow(state.activeTabHost))
-            state.tabPresentations[state.activeTabHost].zoomHeight96[state.gridView] = height96;
+        if (IsWindow(state.activeTabHost)) {
+            auto& tab = state.tabPresentations[state.activeTabHost];
+            tab.zoomHeight96[state.gridView] = height96;
+            tab.preciseZoomHeight96[state.gridView] = 0.;
+        }
     }
     if (!captures.empty()) {
         // Discover the final visible cells once. Geometry changes immediately
@@ -44660,7 +44682,11 @@ LRESULT CALLBACK ItemTipProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
     case WM_ERASEBKGND: return 1;
     case WM_NCHITTEST: return HTTRANSPARENT; // The pointer passes to the view beneath.
     case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
-    case WM_DPICHANGED: return 0; // Placement and size are computed per show.
+#ifndef WM_DPICHANGED_AFTERPARENT
+#define WM_DPICHANGED_AFTERPARENT 0x02E3
+#endif
+    case WM_DPICHANGED:
+    case WM_DPICHANGED_AFTERPARENT: return 0; // Placement and size are computed per show.
     }
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
@@ -50665,7 +50691,11 @@ LRESULT CALLBACK OverlayListProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
     case WM_DISPLAYCHANGE:
         if (s) UpdateRefreshRate(*s);
         return 0;
+#ifndef WM_DPICHANGED_AFTERPARENT
+#define WM_DPICHANGED_AFTERPARENT 0x02E3
+#endif
     case WM_DPICHANGED:
+    case WM_DPICHANGED_AFTERPARENT:
         if (s) { InvalidateDetailJobs(*s); ++s->propertyEpoch; }
         // Never put back a snapshot taken at the old scale while the rename closes.
         if (s) ReleaseRenameUnderlay(s->rename);
@@ -51836,7 +51866,10 @@ LRESULT CALLBACK OverlayListProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             StopKeyboardSelectionAnimation(*s);
             StopScrollAnimation(*s);
             // A settings change resets zoom in every tab, not saved widths.
-            for (auto& tab : s->tabPresentations) tab.second.zoomHeight96 = {};
+            for (auto& tab : s->tabPresentations) {
+                tab.second.zoomHeight96 = {};
+                tab.second.preciseZoomHeight96 = {};
+            }
             // What the columns measure with, before this change (below).
             const float fontBefore = s->fontPx, rowBefore = s->rowPx;
             wchar_t familyBefore[LF_FACESIZE]{};
@@ -51844,6 +51877,7 @@ LRESULT CALLBACK OverlayListProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             // Cache entries are names + Shell metadata, independent of colors,
             // fonts and row-height settings: keep navigation history.
             s->rowHeight96 = {};
+            s->preciseRowHeight96 = {};
             UpdateMetrics(*s);
             UpdateColumns(*s);
             UpdateRefreshRate(*s);
@@ -53436,6 +53470,9 @@ bool AttachShellSelectionEvents(ViewState& state, IDispatch* browser) {
         ModLog(L"[GPU selection] ShellFolderView events subscribed native=%p token=%llu source=%s",
             state.nativeHwnd,token,nativeSource ? L"native-view" : L"verified-browser");
     QueueNativeSelectionHint(state); // Read any selection existing before Advise.
+    if (state.visible && state.inScope && !state.optimisticStartedAt &&
+        TabOwnsActiveView(state))
+        ReconcileNativeViewMode(state);
     return settled(nullptr);
 }
 
@@ -53703,7 +53740,10 @@ void BindTabPresentation(ViewState& state, HWND tabHost) {
     }
     const auto newZoom = found != state.tabPresentations.end() ?
         found->second.zoomHeight96 : std::array<int, 2>{};
-    const bool zoomChanged = state.rowHeight96 != newZoom;
+    const auto newPreciseZoom = found != state.tabPresentations.end() ?
+        found->second.preciseZoomHeight96 : std::array<double, 2>{};
+    const bool zoomChanged = state.rowHeight96 != newZoom ||
+        state.preciseRowHeight96 != newPreciseZoom;
     StopKeyboardSelectionAnimation(state);
     state.activeTabHost = tabHost;
     CancelAutoRefit(state);
@@ -53717,6 +53757,7 @@ void BindTabPresentation(ViewState& state, HWND tabHost) {
     if (zoomChanged) {
         StopScrollAnimation(state);
         state.rowHeight96 = newZoom;
+        state.preciseRowHeight96 = newPreciseZoom;
         UpdateMetrics(state);
         state.textFormatsDirty=true;
         if (state.target || state.presenter) MakeTextFormats(state);
@@ -54455,6 +54496,10 @@ void AttachView(HWND native, ComPtr<IFolderView2>& view,
             ArmAutoRefit(*s);
             if (!s->lastFolderNativePending.empty()) {
                 PostMessageW(overlay,kMsgLastFolderSelection,0,0);
+            }
+            if (!s->folderCache.folders.contains(path)) {
+                s->directoryModePinned = false;
+                s->lastNativeModeProbe = 0;
             }
             if (g_perf.load(std::memory_order_relaxed))
                 ModLog(L"[GPU overlay] optimistic display confirmed: native ready after %llu ms (%s)",

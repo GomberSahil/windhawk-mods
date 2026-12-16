@@ -46,7 +46,7 @@ macOS-style **Shake to Locate** cursor enlargement.
 
 // ==WindhawkModSettings==
 /*
-- baseScalePercent: 50
+- baseScalePercent: 55
   $name: Base cursor size (%)
   $description: Normal macOS cursor size relative to Windows DPI default (100 = native system size, 125-150 = larger crisp pointer) (default = 50)
 - theme: dark
@@ -112,6 +112,7 @@ macOS-style **Shake to Locate** cursor enlargement.
 #include <wincodec.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cwchar>
@@ -1330,8 +1331,8 @@ std::vector<BYTE> BuildAniFile(const std::vector<std::vector<BYTE>>& curFrames,
         framPayloadSize += 8 + padded;
     }
 
-    // Total RIFF content size: 'ACON' (4) + 'anih' chunk (8+36) + 'LIST' (8 + framPayloadSize)
-    const DWORD riffSize = 4 + (8 + 36) + (4 + framPayloadSize);
+    // Total RIFF content size: 'ACON' (4) + 'anih' chunk (8+36) + 'LIST' chunk (8+framPayloadSize)
+    const DWORD riffSize = 4 + (8 + 36) + (8 + framPayloadSize);
 
     std::vector<BYTE> ani;
     ani.reserve(8 + riffSize);
@@ -1397,6 +1398,8 @@ bool WriteAllBytes(PCWSTR path, const std::vector<BYTE>& data) {
 ////////////////////////////////////////////////////////////////////////////////
 // Asset Cache Manager
 
+std::atomic<bool> g_unloading{false};
+
 void DeleteDirectoryRecursive(PCWSTR dirPath) {
     WCHAR pattern[MAX_PATH];
     if (swprintf_s(pattern, L"%s\\*", dirPath) <= 0) {
@@ -1454,8 +1457,10 @@ class CursorAssetCache {
             return false;
         }
 
-        // Remove stale caches for other settings/sessions
-        CleanupOldCaches(storage, sig);
+        // Remove stale caches for other settings within the current session only
+        WCHAR sessionSuffix[32];
+        swprintf_s(sessionSuffix, L"_p%lu", sessionId);
+        CleanupOldCaches(storage, sig, sessionSuffix);
 
         wcscpy_s(cacheDir_, targetDir);
         CreateDirectoryW(cacheDir_, nullptr);
@@ -1466,17 +1471,23 @@ class CursorAssetCache {
             return true;
         }
 
-        // Build sorted unique mip sizes: includes normalSize for 1:1 desktop crispness
-        std::vector<int> mips = {normalSize, 32, 48, 64, 96, 128, 192, 256, 384};
+        // Build sorted unique mip sizes up to 256 (max expressible .cur ICONDIRENTRY size)
+        std::vector<int> mips = {normalSize, 32, 48, 64, 96, 128, 192, 256};
         std::sort(mips.begin(), mips.end());
         mips.erase(std::unique(mips.begin(), mips.end()), mips.end());
 
         std::vector<BYTE> px;
         for (size_t i = 0; i < kCursorCount; i++) {
+            if (g_unloading.load(std::memory_order_relaxed)) {
+                return false;
+            }
             const CursorDescriptor& desc = kCursors[i];
             if (!desc.isAnimated) {
                 std::vector<CurImageEntry> entries;
                 for (int sz : mips) {
+                    if (g_unloading.load(std::memory_order_relaxed)) {
+                        return false;
+                    }
                     if (!renderer.RenderStraightBGRA(desc.kind, sz, 0, settings,
                                                      px)) {
                         return false;
@@ -1507,6 +1518,9 @@ class CursorAssetCache {
                 aniFrames.reserve(kBeachballFrameCount);
 
                 for (int f = 0; f < kBeachballFrameCount; f++) {
+                    if (g_unloading.load(std::memory_order_relaxed)) {
+                        return false;
+                    }
                     std::vector<CurImageEntry> frameEntries;
                     for (int sz : mips) {
                         if (!renderer.RenderStraightBGRA(desc.kind, sz, f,
@@ -1575,23 +1589,32 @@ class CursorAssetCache {
    private:
     WCHAR cacheDir_[MAX_PATH]{};
 
-    static void CleanupOldCaches(PCWSTR storageDir, PCWSTR keepName) {
+    static void CleanupOldCaches(PCWSTR storageDir,
+                                 PCWSTR keepName,
+                                 PCWSTR sessionSuffix) {
         WCHAR pattern[MAX_PATH];
         if (swprintf_s(pattern, L"%s\\v*", storageDir) <= 0) {
             return;
         }
+        const size_t suffixLen = wcslen(sessionSuffix);
         WIN32_FIND_DATAW fd;
         HANDLE hFind = FindFirstFileW(pattern, &fd);
         if (hFind == INVALID_HANDLE_VALUE) {
             return;
         }
         do {
-            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
-                _wcsicmp(fd.cFileName, keepName) != 0) {
-                WCHAR oldDir[MAX_PATH];
-                if (swprintf_s(oldDir, L"%s\\%s", storageDir, fd.cFileName) >
-                    0) {
-                    DeleteDirectoryRecursive(oldDir);
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                const size_t nameLen = wcslen(fd.cFileName);
+                const bool sameSession =
+                    nameLen >= suffixLen &&
+                    _wcsicmp(fd.cFileName + (nameLen - suffixLen),
+                             sessionSuffix) == 0;
+                if (sameSession && _wcsicmp(fd.cFileName, keepName) != 0) {
+                    WCHAR oldDir[MAX_PATH];
+                    if (swprintf_s(oldDir, L"%s\\%s", storageDir,
+                                   fd.cFileName) > 0) {
+                        DeleteDirectoryRecursive(oldDir);
+                    }
                 }
             }
         } while (FindNextFileW(hFind, &fd));
@@ -1644,7 +1667,8 @@ void RestoreOriginalWindowsCursors() {
 
 struct MonitorMetrics {
     LONGLONG frameInterval100ns;
-    int dipHeight;
+    int pxHeight;
+    double dpiScale;
 };
 
 MonitorMetrics QueryCursorMonitorMetrics() {
@@ -1678,8 +1702,7 @@ MonitorMetrics QueryCursorMonitorMetrics() {
     }
 
     hz = std::clamp(hz, 30, 360);
-    return {10'000'000LL / hz,
-            static_cast<int>(std::lround(pxHeight / dpiScale))};
+    return {10'000'000LL / hz, pxHeight, dpiScale};
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1902,6 +1925,9 @@ class MacOsCursorController {
     }
 
     void OnRawInput() {
+        if (pendingBaseRestore_) {
+            ReturnToBaseIdle();
+        }
         if (!settings_.shakeEnabled) {
             return;
         }
@@ -1945,6 +1971,9 @@ class MacOsCursorController {
 
     void OnTimer() {
         if (phase_ == AnimPhase::Idle) {
+            if (pendingBaseRestore_) {
+                ReturnToBaseIdle();
+            }
             return;
         }
         const ULONGLONG now = GetTickCount64();
@@ -1997,6 +2026,7 @@ class MacOsCursorController {
 
     AnimPhase phase_ = AnimPhase::Idle;
     bool animating_ = false;
+    bool pendingBaseRestore_ = false;
     ULONGLONG lastMoveMs_ = 0;
     ULONGLONG lastShakeMs_ = 0;
     ULONGLONG shakeAccumMs_ = 0;
@@ -2156,15 +2186,17 @@ class MacOsCursorController {
         }
     }
 
-    void UpdateOtherCursors(int size, ULONGLONG tickStart) {
+    void UpdateOtherCursors(int size,
+                            ULONGLONG tickStart,
+                            int maxUpdates = 4) {
         CURSORINFO info = {};
         info.cbSize = sizeof(info);
         const HCURSOR visible = GetCursorInfo(&info) ? info.hCursor : nullptr;
         const ULONGLONG now = GetTickCount64();
 
         int updated = 0;
-        for (size_t n = 0; n < kCursorCount && updated < 4 &&
-                           GetTickCount64() - tickStart < 8;
+        for (size_t n = 0; n < kCursorCount && updated < maxUpdates &&
+                           (maxUpdates > 4 || GetTickCount64() - tickStart < 8);
              n++) {
             const size_t i = nextOtherIdx_;
             nextOtherIdx_ = (nextOtherIdx_ + 1) % kCursorCount;
@@ -2230,11 +2262,13 @@ class MacOsCursorController {
                 const MonitorMetrics mon = QueryCursorMonitorMetrics();
                 frameInterval100ns_ = mon.frameInterval100ns;
                 const double pointerScale = ReadPointerScale();
-                const int rawLimit =
-                    settings_.sizeLimitPx > 0 ? settings_.sizeLimitPx
-                                              : mon.dipHeight;
+                const int rawLimitPx =
+                    settings_.sizeLimitPx > 0
+                        ? static_cast<int>(
+                              std::lround(settings_.sizeLimitPx * mon.dpiScale))
+                        : mon.pxHeight;
                 sizeCeiling_ = std::clamp(
-                    static_cast<int>(std::lround(rawLimit / pointerScale)),
+                    static_cast<int>(std::lround(rawLimitPx / pointerScale)),
                     normalSize_, 384);
                 enlargedSize_ = std::min(
                     normalSize_ * settings_.shakeScalePercent / 100,
@@ -2314,6 +2348,7 @@ class MacOsCursorController {
 
         if (t < 1.0) {
             if (phase_ == AnimPhase::Growing &&
+                settings_.holdDurationMs > 0 &&
                 now - lastShakeMs_ >=
                     static_cast<ULONGLONG>(settings_.holdDurationMs)) {
                 StartShrink(now);
@@ -2335,6 +2370,9 @@ class MacOsCursorController {
                 StartShrink(now);
                 return;
             }
+            // Ensure all remaining cursor slots reach peak size before entering Enlarged
+            UpdateOtherCursors(pxSize, tickStartMs_,
+                               static_cast<int>(kCursorCount));
             phase_ = AnimPhase::Enlarged;
             if (settings_.animatedBeachball && IsVisibleCursorAnimated()) {
                 animating_ = true;
@@ -2355,21 +2393,26 @@ class MacOsCursorController {
         if (timer_) {
             CancelWaitableTimer(timer_);
         }
+        bool allRestored = true;
         for (size_t i = 0; i < kCursorCount; i++) {
             const bool needRestore =
                 slots_[i].appliedSize != normalSize_ ||
                 (kCursors[i].isAnimated && settings_.animatedBeachball &&
                  !slots_[i].appliedAniFile);
-            if (needRestore) {
-                ApplyBaseCursorSlot(i);
+            if (needRestore && !ApplyBaseCursorSlot(i)) {
+                allRestored = false;
             }
         }
+        pendingBaseRestore_ = !allRestored;
         ForceCursorRedraw();
         phase_ = AnimPhase::Idle;
         animating_ = false;
         shakeAccumMs_ = 0;
         currentSize_ = normalSize_;
         detector_.Clear();
+        if (pendingBaseRestore_) {
+            ScheduleTimer(500 * 10'000LL);
+        }
     }
 
     void ScheduleTimer(LONGLONG delay100ns) {
@@ -2407,6 +2450,8 @@ HWND g_workerHwnd = nullptr;
 bool g_workerInitOk = false;
 LPTOP_LEVEL_EXCEPTION_FILTER g_prevExceptionFilter = nullptr;
 MacOsCursorController* g_controller = nullptr;
+SRWLOCK g_pendingSettingsLock = SRWLOCK_INIT;
+std::unique_ptr<ModSettings> g_pendingSettings;
 
 LONG WINAPI CrashSafeExceptionFilter(EXCEPTION_POINTERS* info) {
     if (Wh_GetIntValue(L"cursorsModified", 0) != 0) {
@@ -2429,6 +2474,7 @@ LRESULT CALLBACK WorkerWindowProc(HWND hwnd,
             break;
 
         case WM_DISPLAYCHANGE:
+        case WM_DPICHANGED:
             if (g_controller && !s_inEnvChange) {
                 s_inEnvChange = true;
                 g_controller->OnEnvironmentChanged();
@@ -2451,8 +2497,10 @@ LRESULT CALLBACK WorkerWindowProc(HWND hwnd,
             break;
 
         case WM_APP_SETTINGS_CHANGED: {
-            std::unique_ptr<ModSettings> next(
-                reinterpret_cast<ModSettings*>(lParam));
+            std::unique_ptr<ModSettings> next;
+            AcquireSRWLockExclusive(&g_pendingSettingsLock);
+            next = std::move(g_pendingSettings);
+            ReleaseSRWLockExclusive(&g_pendingSettingsLock);
             if (g_controller && next) {
                 g_controller->OnSettingsChanged(*next);
             }
@@ -2519,6 +2567,7 @@ DWORD WINAPI WorkerThreadProc(LPVOID param) {
     initialSettings.reset();
 
     if (!controller.Init()) {
+        controller.Shutdown();
         DestroyWindow(hwnd);
         UnregisterClassW(kWindowClassName, inst);
         if (SUCCEEDED(comHr)) {
@@ -2619,22 +2668,26 @@ void WhTool_ModSettingsChanged() {
     if (!g_workerHwnd) {
         return;
     }
-    auto* next = new ModSettings(LoadModSettings());
-    if (!PostMessageW(g_workerHwnd, WM_APP_SETTINGS_CHANGED, 0,
-                      reinterpret_cast<LPARAM>(next))) {
-        delete next;
-    }
+    auto next = std::make_unique<ModSettings>(LoadModSettings());
+    AcquireSRWLockExclusive(&g_pendingSettingsLock);
+    g_pendingSettings = std::move(next);
+    ReleaseSRWLockExclusive(&g_pendingSettingsLock);
+    PostMessageW(g_workerHwnd, WM_APP_SETTINGS_CHANGED, 0, 0);
 }
 
 void WhTool_ModUninit() {
+    g_unloading.store(true, std::memory_order_release);
     if (g_workerHwnd) {
         PostMessageW(g_workerHwnd, WM_CLOSE, 0, 0);
     }
     if (g_workerThread) {
-        WaitForSingleObject(g_workerThread, 5000);
+        WaitForSingleObject(g_workerThread, 10000);
         CloseHandle(g_workerThread);
         g_workerThread = nullptr;
     }
+    AcquireSRWLockExclusive(&g_pendingSettingsLock);
+    g_pendingSettings.reset();
+    ReleaseSRWLockExclusive(&g_pendingSettingsLock);
     SetUnhandledExceptionFilter(g_prevExceptionFilter);
     if (Wh_GetIntValue(L"cursorsModified", 0) != 0) {
         RestoreOriginalWindowsCursors();

@@ -1,0 +1,1180 @@
+// ==WindhawkMod==
+// @id              smooth-scroll
+// @name            Smooth Scroll
+// @description     Smooth macOS-style mouse wheel scrolling with velocity acceleration and momentum across Windows apps and browsers
+// @version         1.0.0
+// @include         windhawk.exe
+// @compilerOptions -luser32 -lshell32 -ladvapi32
+// ==/WindhawkMod==
+
+// ==WindhawkModReadme==
+/*
+# Smooth Scroll
+
+Brings macOS-style smooth, momentum-based mouse wheel scrolling to Windows apps
+and browsers (Chrome, Edge, Firefox, VS Code, Electron apps, File Explorer, and
+more).
+
+## Features
+
+* **Silky high-resolution scrolling**: Converts discrete mouse wheel notches
+  into smooth display-refresh-rate (`60–360 Hz`) fractional scroll events.
+* **macOS-like flick acceleration & inertia**: Single notches stay precise while
+  rapid flicks accelerate smoothly and glide naturally to a stop; reversing
+  direction cancels opposing momentum immediately.
+* **Windows direction by default**: Keeps standard Windows wheel direction by
+  default, with an optional **Natural (macOS) scroll direction** toggle.
+* **Horizontal scrolling**: Supports native horizontal wheels and `Shift + Wheel`
+  smooth horizontal scrolling.
+* **Smart passthrough**:
+  * Passes Precision Touchpad fractional scroll streams through untouched.
+  * Passes `Ctrl + Wheel` / `Alt + Wheel` through immediately without momentum.
+  * Automatically bypasses fullscreen games/presentations, Administrator
+    (elevated) windows, and user-configured excluded apps.
+*/
+// ==/WindhawkModReadme==
+
+// ==WindhawkModSettings==
+/*
+- stepMultiplierPercent: 100
+  $name: Scroll speed (%)
+  $description: Overall scroll distance multiplier per wheel notch (100 = standard Windows distance) (default = 100)
+- smoothness: 45
+  $name: Glide smoothness (10-100)
+  $description: Higher values produce a longer, silkier momentum glide; lower values stop faster (default = 45)
+- acceleration: 65
+  $name: Flick acceleration (0-100)
+  $description: Extra speed boost when spinning the wheel rapidly (0 = constant distance per notch) (default = 65)
+- reverseVertical: false
+  $name: Natural (macOS) vertical scroll direction
+  $description: Invert vertical wheel direction to match macOS Natural scrolling (default = off)
+- reverseHorizontal: false
+  $name: Reverse horizontal scroll direction
+  $description: Invert horizontal scroll direction (default = off)
+- shiftHorizontal: true
+  $name: Shift + Wheel scrolls horizontally
+  $description: Hold Shift while scrolling vertically to scroll smoothly horizontally (default = on)
+- zoomPassthrough: true
+  $name: Instant Ctrl/Alt + Wheel passthrough
+  $description: Bypass smoothing when Ctrl or Alt is held so browser/app zooming stays instant (default = on)
+- disableInFullscreen: true
+  $name: Disable in fullscreen apps and games
+  $description: Automatically pass through raw wheel input in exclusive/borderless fullscreen apps, games, and presentations (default = on)
+- excludedApps: ""
+  $name: Excluded applications
+  $description: Comma-separated executable names to bypass (e.g. cs2.exe, valorant.exe, blender.exe)
+*/
+// ==/WindhawkModSettings==
+
+#ifndef WINVER
+#define WINVER 0x0A00
+#endif
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
+
+#include <windows.h>
+#include <shellapi.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <cwchar>
+#include <cwctype>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace {
+
+////////////////////////////////////////////////////////////////////////////////
+// Settings
+
+struct ModSettings {
+    int stepMultiplierPercent = 100;
+    int smoothness = 45;
+    int acceleration = 65;
+    bool reverseVertical = false;
+    bool reverseHorizontal = false;
+    bool shiftHorizontal = true;
+    bool zoomPassthrough = true;
+    bool disableInFullscreen = true;
+    std::vector<std::wstring> excludedApps;
+};
+
+int ClampIntSetting(PCWSTR name, int fallback, int minVal, int maxVal) {
+    int v = Wh_GetIntSetting(name);
+    if (v <= 0) {
+        v = fallback;
+    }
+    return std::clamp(v, minVal, maxVal);
+}
+
+std::wstring TrimLower(std::wstring s) {
+    size_t start = 0;
+    while (start < s.size() && std::iswspace(s[start])) {
+        start++;
+    }
+    size_t end = s.size();
+    while (end > start && std::iswspace(s[end - 1])) {
+        end--;
+    }
+    s = s.substr(start, end - start);
+    for (wchar_t& ch : s) {
+        ch = static_cast<wchar_t>(std::towlower(ch));
+    }
+    return s;
+}
+
+std::vector<std::wstring> ParseExcludedApps(PCWSTR raw) {
+    std::vector<std::wstring> out;
+    if (!raw || !*raw) {
+        return out;
+    }
+    std::wstring current;
+    for (const wchar_t* p = raw;; ++p) {
+        const wchar_t ch = *p;
+        if (ch == L',' || ch == L';' || ch == L'\0') {
+            std::wstring item = TrimLower(current);
+            if (!item.empty()) {
+                out.push_back(std::move(item));
+            }
+            current.clear();
+            if (ch == L'\0') {
+                break;
+            }
+        } else {
+            current.push_back(ch);
+        }
+    }
+    return out;
+}
+
+ModSettings LoadModSettings() {
+    ModSettings s;
+    s.stepMultiplierPercent =
+        ClampIntSetting(L"stepMultiplierPercent", 100, 25, 400);
+    s.smoothness = ClampIntSetting(L"smoothness", 45, 10, 100);
+    s.acceleration =
+        std::clamp(Wh_GetIntSetting(L"acceleration"), 0, 100);
+    s.reverseVertical = Wh_GetIntSetting(L"reverseVertical") != 0;
+    s.reverseHorizontal = Wh_GetIntSetting(L"reverseHorizontal") != 0;
+    s.shiftHorizontal = Wh_GetIntSetting(L"shiftHorizontal") != 0;
+    s.zoomPassthrough = Wh_GetIntSetting(L"zoomPassthrough") != 0;
+    s.disableInFullscreen = Wh_GetIntSetting(L"disableInFullscreen") != 0;
+
+    PCWSTR excl = Wh_GetStringSetting(L"excludedApps");
+    if (excl) {
+        s.excludedApps = ParseExcludedApps(excl);
+        Wh_FreeStringSetting(excl);
+    }
+    return s;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Process / Window Bypass Helpers
+
+bool IsCurrentProcessElevated() {
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+        return false;
+    }
+    TOKEN_ELEVATION elev{};
+    DWORD bytes = 0;
+    const BOOL ok = GetTokenInformation(token, TokenElevation, &elev,
+                                        sizeof(elev), &bytes);
+    CloseHandle(token);
+    return ok && elev.TokenIsElevated != 0;
+}
+
+bool IsCursorClipped() {
+    RECT clip{};
+    if (!GetClipCursor(&clip)) {
+        return false;
+    }
+    const int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    const int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    const int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    const int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    return clip.left > vx || clip.top > vy ||
+           clip.right < vx + vw || clip.bottom < vy + vh;
+}
+
+bool IsKnownGameWindowClass(const wchar_t* cls) {
+    if (!cls || !*cls) {
+        return false;
+    }
+    static constexpr const wchar_t* kGameClasses[] = {
+        L"UnrealWindow",     L"UnityWndClass",       L"SDL_app",
+        L"GLFW30",           L"Godot_Engine",        L"Valve001",
+        L"CryENGINE",        L"grcWindow",           L"RiotWindowClass",
+        L"LWJGL",            L"Direct3DWindowClass", L"TankWindowClass",
+        L"Respawn001",
+    };
+    for (const wchar_t* g : kGameClasses) {
+        if (_wcsicmp(cls, g) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool IsDesktopOrScrollableFullscreenApp(const std::wstring& exeLower,
+                                        const wchar_t* cls) {
+    if (cls &&
+        (_wcsicmp(cls, L"Progman") == 0 || _wcsicmp(cls, L"WorkerW") == 0 ||
+         _wcsicmp(cls, L"Shell_TrayWnd") == 0 ||
+         _wcsicmp(cls, L"Shell_SecondaryTrayWnd") == 0)) {
+        return true;
+    }
+    static constexpr const wchar_t* kAllowFullscreenExes[] = {
+        L"chrome.exe",     L"msedge.exe",         L"firefox.exe",
+        L"brave.exe",      L"opera.exe",          L"vivaldi.exe",
+        L"zen.exe",        L"arc.exe",            L"code.exe",
+        L"devenv.exe",     L"windowsterminal.exe", L"wezterm-gui.exe",
+        L"alacritty.exe",  L"obsidian.exe",       L"notion.exe",
+        L"explorer.exe",
+    };
+    for (const wchar_t* e : kAllowFullscreenExes) {
+        if (exeLower == e) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool IsWindowBorderlessFullscreen(HWND root) {
+    RECT rc{};
+    if (!GetWindowRect(root, &rc)) {
+        return false;
+    }
+    HMONITOR mon = MonitorFromWindow(root, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(mon, &mi)) {
+        return false;
+    }
+    return rc.left <= mi.rcMonitor.left && rc.top <= mi.rcMonitor.top &&
+           rc.right >= mi.rcMonitor.right && rc.bottom >= mi.rcMonitor.bottom;
+}
+
+bool InspectWindowBypass(
+    HWND root,
+    bool selfElevated,
+    bool checkFullscreenAndGames,
+    const std::vector<std::wstring>& excludedApps) {
+    if (!root) {
+        return false;
+    }
+
+    WCHAR cls[128]{};
+    GetClassNameW(root, cls, ARRAYSIZE(cls));
+    if (checkFullscreenAndGames && IsKnownGameWindowClass(cls)) {
+        return true;
+    }
+
+    DWORD pid = 0;
+    GetWindowThreadProcessId(root, &pid);
+    if (pid == 0) {
+        return false;
+    }
+
+    HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!proc) {
+        return !selfElevated && GetLastError() == ERROR_ACCESS_DENIED;
+    }
+
+    bool bypass = false;
+    if (!selfElevated) {
+        HANDLE token = nullptr;
+        if (OpenProcessToken(proc, TOKEN_QUERY, &token)) {
+            TOKEN_ELEVATION elev{};
+            DWORD bytes = 0;
+            if (GetTokenInformation(token, TokenElevation, &elev, sizeof(elev),
+                                    &bytes) &&
+                elev.TokenIsElevated != 0) {
+                bypass = true;
+            }
+            CloseHandle(token);
+        } else if (GetLastError() == ERROR_ACCESS_DENIED) {
+            bypass = true;
+        }
+    }
+
+    if (!bypass && (checkFullscreenAndGames || !excludedApps.empty())) {
+        WCHAR exePath[MAX_PATH];
+        DWORD len = ARRAYSIZE(exePath);
+        if (QueryFullProcessImageNameW(proc, 0, exePath, &len) && len > 0) {
+            const wchar_t* slash = wcsrchr(exePath, L'\\');
+            const std::wstring exeName =
+                TrimLower(slash ? (slash + 1) : exePath);
+
+            for (const auto& pattern : excludedApps) {
+                if (exeName == pattern) {
+                    bypass = true;
+                    break;
+                }
+            }
+
+            if (!bypass && checkFullscreenAndGames &&
+                IsWindowBorderlessFullscreen(root) &&
+                !IsDesktopOrScrollableFullscreenApp(exeName, cls)) {
+                bypass = true;
+            }
+        }
+    }
+
+    CloseHandle(proc);
+    return bypass;
+}
+
+LONGLONG QueryMonitorFrameInterval100nsAtPoint(POINT pt) {
+    int hz = 60;
+    HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    MONITORINFOEXW mi{};
+    mi.cbSize = sizeof(mi);
+    if (GetMonitorInfoW(mon, reinterpret_cast<LPMONITORINFO>(&mi))) {
+        DEVMODEW dm{};
+        dm.dmSize = sizeof(dm);
+        if (EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm) &&
+            dm.dmDisplayFrequency > 1) {
+            hz = static_cast<int>(dm.dmDisplayFrequency);
+        }
+    }
+    // Cap emission rate at 120 Hz to avoid saturating Chromium/app UI threads on 144-360 Hz displays
+    hz = std::clamp(hz, 30, 120);
+    return 10'000'000LL / hz;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Smooth Scroll Controller (Worker Thread)
+
+constexpr ULONG_PTR kInjectedExtraInfo = 0x4D414353ULL;  // "MACS"
+constexpr UINT WM_APP_WHEEL_TICK = WM_APP + 1;
+constexpr UINT WM_APP_SETTINGS_CHANGED = WM_APP + 2;
+
+struct ScrollAxisState {
+    double remaining = 0.0;
+    double emitCarry = 0.0;
+    double streak = 0.0;
+    ULONGLONG lastTickMs = 0;
+
+    bool IsIdle() const {
+        return std::abs(remaining) < 1e-6 && std::abs(emitCarry) < 1e-6;
+    }
+
+    void Reset() {
+        remaining = 0.0;
+        emitCarry = 0.0;
+        streak = 0.0;
+        lastTickMs = 0;
+    }
+};
+
+class SmoothScrollController {
+   public:
+    bool Init(bool selfElevated) {
+        selfElevated_ = selfElevated;
+        QueryPerformanceFrequency(&qpcFreq_);
+        if (qpcFreq_.QuadPart <= 0) {
+            return false;
+        }
+
+        timer_ = CreateWaitableTimerExW(nullptr, nullptr,
+                                        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                        TIMER_ALL_ACCESS);
+        if (!timer_) {
+            timer_ = CreateWaitableTimerExW(nullptr, nullptr, 0, TIMER_ALL_ACCESS);
+        }
+        if (!timer_) {
+            Wh_Log(L"CreateWaitableTimerExW failed: %lu", GetLastError());
+            return false;
+        }
+        return true;
+    }
+
+    void Shutdown() {
+        if (timer_) {
+            CancelWaitableTimer(timer_);
+            CloseHandle(timer_);
+            timer_ = nullptr;
+        }
+        vertical_.Reset();
+        horizontal_.Reset();
+        animating_ = false;
+    }
+
+    HANDLE TimerHandle() const { return timer_; }
+
+    // Called from LowLevelMouseProc on the dedicated hook thread.
+    // Uses only fast user32/kernel32 calls (< 0.01 ms on cache miss) and reads
+    // fullscreen state updated asynchronously by the physics thread.
+    bool ShouldBypassHook(POINT pt) {
+        const ModSettingsSnapshot snap = LoadHookSnapshot();
+        if (snap.zoomPassthrough &&
+            ((GetAsyncKeyState(VK_CONTROL) & 0x8000) ||
+             (GetAsyncKeyState(VK_MENU) & 0x8000))) {
+            return true;
+        }
+
+        if (snap.disableInFullscreen &&
+            (fullscreenBypass_.load(std::memory_order_relaxed) ||
+             IsCursorClipped())) {
+            return true;
+        }
+
+        HWND target = WindowFromPoint(pt);
+        HWND root = target ? GetAncestor(target, GA_ROOT) : nullptr;
+        if (!root) {
+            root = target;
+        }
+
+        const uint64_t gen =
+            settingsGeneration_.load(std::memory_order_acquire);
+        const ULONGLONG now = GetTickCount64();
+        if (gen == cachedGen_ && root == cachedHwnd_ &&
+            now - cachedAtMs_ < 500) {
+            return cachedBypass_;
+        }
+
+        std::vector<std::wstring> excludedCopy;
+        if (hasExcludedApps_.load(std::memory_order_relaxed)) {
+            AcquireSRWLockShared(&settingsLock_);
+            excludedCopy = settings_.excludedApps;
+            ReleaseSRWLockShared(&settingsLock_);
+        }
+        const bool bypass = InspectWindowBypass(
+            root, selfElevated_, snap.disableInFullscreen, excludedCopy);
+
+        cachedGen_ = gen;
+        cachedHwnd_ = root;
+        cachedAtMs_ = now;
+        cachedBypass_ = bypass;
+        return bypass;
+    }
+
+    bool IsShiftHorizontalEnabled() const {
+        return shiftHorizontal_.load(std::memory_order_relaxed);
+    }
+
+    void RefreshFullscreenState() {
+        if (!settings_.disableInFullscreen) {
+            fullscreenBypass_.store(false, std::memory_order_relaxed);
+            return;
+        }
+        const ULONGLONG now = GetTickCount64();
+        if (now - lastFullscreenCheckMs_ < 250) {
+            return;
+        }
+        lastFullscreenCheckMs_ = now;
+        QUERY_USER_NOTIFICATION_STATE state{};
+        const bool fs = SUCCEEDED(SHQueryUserNotificationState(&state)) &&
+                        (state == QUNS_BUSY ||
+                         state == QUNS_RUNNING_D3D_FULL_SCREEN ||
+                         state == QUNS_PRESENTATION_MODE);
+        fullscreenBypass_.store(fs, std::memory_order_relaxed);
+    }
+
+    void SyncHookAtomics() {
+        zoomPassthrough_.store(settings_.zoomPassthrough,
+                               std::memory_order_relaxed);
+        disableInFullscreen_.store(settings_.disableInFullscreen,
+                                   std::memory_order_relaxed);
+        shiftHorizontal_.store(settings_.shiftHorizontal,
+                               std::memory_order_relaxed);
+        hasExcludedApps_.store(!settings_.excludedApps.empty(),
+                               std::memory_order_relaxed);
+    }
+
+    void SetSettings(const ModSettings& s) {
+        AcquireSRWLockExclusive(&settingsLock_);
+        settings_ = s;
+        ReleaseSRWLockExclusive(&settingsLock_);
+        SyncHookAtomics();
+    }
+
+    void OnSettingsChanged(const ModSettings& next) {
+        AcquireSRWLockExclusive(&settingsLock_);
+        settings_ = next;
+        ReleaseSRWLockExclusive(&settingsLock_);
+        SyncHookAtomics();
+        settingsGeneration_.fetch_add(1, std::memory_order_release);
+        lastFullscreenCheckMs_ = 0;
+        fullscreenBypass_.store(false, std::memory_order_relaxed);
+        vertical_.Reset();
+        horizontal_.Reset();
+        StopTimer();
+    }
+
+    void OnWheelTick(bool horizontal, SHORT rawDelta, POINT pt) {
+        if (rawDelta == 0) {
+            return;
+        }
+
+        RefreshFullscreenState();
+
+        const bool wasIdle = !animating_;
+        if (wasIdle) {
+            frameInterval100ns_ = QueryMonitorFrameInterval100nsAtPoint(pt);
+            QueryPerformanceCounter(&lastStepQpc_);
+        }
+
+        double signedDelta = static_cast<double>(rawDelta);
+        if (horizontal) {
+            if (settings_.reverseHorizontal) {
+                signedDelta = -signedDelta;
+            }
+        } else {
+            if (settings_.reverseVertical) {
+                signedDelta = -signedDelta;
+            }
+        }
+
+        signedDelta *= settings_.stepMultiplierPercent / 100.0;
+
+        ScrollAxisState& axis = horizontal ? horizontal_ : vertical_;
+        const ULONGLONG now = GetTickCount64();
+
+        // Cancel opposing momentum immediately when direction reverses
+        if ((axis.remaining > 0.0 && signedDelta < 0.0) ||
+            (axis.remaining < 0.0 && signedDelta > 0.0)) {
+            axis.remaining = 0.0;
+            axis.emitCarry = 0.0;
+            axis.streak = 0.0;
+        }
+
+        // macOS-like acceleration curve on rapid consecutive ticks
+        double accel = 1.0;
+        if (axis.lastTickMs != 0 && now >= axis.lastTickMs) {
+            const ULONGLONG dtMs = now - axis.lastTickMs;
+            if (dtMs < 180) {
+                const double speedFactor =
+                    std::clamp((180.0 - dtMs) / 150.0, 0.0, 1.0);
+                axis.streak = std::min(
+                    1.0, axis.streak * std::exp(-static_cast<double>(dtMs) /
+                                                220.0) +
+                             0.28 * speedFactor);
+                const double maxExtra =
+                    (settings_.acceleration / 100.0) * 2.5;
+                accel = 1.0 + maxExtra * (axis.streak * axis.streak);
+            } else {
+                axis.streak = 0.0;
+            }
+        }
+        axis.lastTickMs = now;
+        axis.remaining += signedDelta * accel;
+
+        if (wasIdle) {
+            animating_ = true;
+            // Immediate initial kick (>= 10 ms equivalent) so tick 0 feels instant
+            const double initialStepSec =
+                std::max(frameInterval100ns_ / 10'000'000.0, 0.010);
+            AdvanceAndEmit(initialStepSec);
+            QueryPerformanceCounter(&lastStepQpc_);
+            if (!vertical_.IsIdle() || !horizontal_.IsIdle()) {
+                ScheduleTimer(frameInterval100ns_);
+            } else {
+                StopTimer();
+            }
+        }
+    }
+
+    void OnTimer() {
+        if (!animating_) {
+            return;
+        }
+
+        LARGE_INTEGER nowQpc{};
+        QueryPerformanceCounter(&nowQpc);
+        double dtSec = static_cast<double>(nowQpc.QuadPart - lastStepQpc_.QuadPart) /
+                       static_cast<double>(qpcFreq_.QuadPart);
+        lastStepQpc_ = nowQpc;
+        dtSec = std::clamp(dtSec, 0.001, 0.05);
+
+        AdvanceAndEmit(dtSec);
+
+        if (!vertical_.IsIdle() || !horizontal_.IsIdle()) {
+            LARGE_INTEGER afterQpc{};
+            QueryPerformanceCounter(&afterQpc);
+            const LONGLONG work100ns =
+                ((afterQpc.QuadPart - nowQpc.QuadPart) * 10'000'000LL) /
+                qpcFreq_.QuadPart;
+            ScheduleTimer(frameInterval100ns_ - work100ns);
+        } else {
+            StopTimer();
+        }
+    }
+
+   private:
+    struct ModSettingsSnapshot {
+        bool zoomPassthrough;
+        bool disableInFullscreen;
+    };
+
+    ModSettingsSnapshot LoadHookSnapshot() const {
+        return {zoomPassthrough_.load(std::memory_order_relaxed),
+                disableInFullscreen_.load(std::memory_order_relaxed)};
+    }
+
+    SRWLOCK settingsLock_ = SRWLOCK_INIT;
+    ModSettings settings_;
+    std::atomic<bool> zoomPassthrough_{true};
+    std::atomic<bool> disableInFullscreen_{true};
+    std::atomic<bool> shiftHorizontal_{true};
+    std::atomic<bool> hasExcludedApps_{false};
+    std::atomic<bool> fullscreenBypass_{false};
+    std::atomic<uint64_t> settingsGeneration_{0};
+    ULONGLONG lastFullscreenCheckMs_ = 0;
+
+    HANDLE timer_ = nullptr;
+    LARGE_INTEGER qpcFreq_{};
+    LARGE_INTEGER lastStepQpc_{};
+    LONGLONG frameInterval100ns_ = 166'667;
+    bool animating_ = false;
+    bool selfElevated_ = false;
+
+    ScrollAxisState vertical_;
+    ScrollAxisState horizontal_;
+
+    // Hook-thread-only bypass cache
+    uint64_t cachedGen_ = UINT64_MAX;
+    HWND cachedHwnd_ = nullptr;
+    ULONGLONG cachedAtMs_ = 0;
+    bool cachedBypass_ = false;
+
+    double DecayRatePerSecond() const {
+        const double t =
+            std::clamp((settings_.smoothness - 10) / 90.0, 0.0, 1.0);
+        // Smoothness 10 -> 42/s (~90 ms), 45 -> 29.6/s (~135 ms), 100 -> 10/s (~400 ms)
+        return 42.0 - t * 32.0;
+    }
+
+    int StepAxis(ScrollAxisState& axis, double decay) {
+        if (axis.IsIdle()) {
+            return 0;
+        }
+        const double step = axis.remaining * decay;
+        axis.remaining -= step;
+        axis.emitCarry += step;
+
+        if (std::abs(axis.remaining) < 2.5) {
+            axis.emitCarry += axis.remaining;
+            axis.remaining = 0.0;
+            const int finalSend = static_cast<int>(std::trunc(axis.emitCarry));
+            axis.emitCarry = 0.0;
+            return finalSend;
+        }
+
+        // Avoid emitting 1-2 unit sub-pixel noise while still gliding
+        if (std::abs(axis.emitCarry) < 3.0) {
+            return 0;
+        }
+
+        const int toSend = static_cast<int>(std::trunc(axis.emitCarry));
+        axis.emitCarry -= toSend;
+        return toSend;
+    }
+
+    void AdvanceAndEmit(double dtSec) {
+        const double k = DecayRatePerSecond();
+        const double decay = 1.0 - std::exp(-k * dtSec);
+
+        const int vDelta = StepAxis(vertical_, decay);
+        const int hDelta = StepAxis(horizontal_, decay);
+
+        INPUT inputs[2]{};
+        UINT count = 0;
+
+        if (vDelta != 0) {
+            inputs[count].type = INPUT_MOUSE;
+            inputs[count].mi.dwFlags = MOUSEEVENTF_WHEEL;
+            inputs[count].mi.mouseData = static_cast<DWORD>(vDelta);
+            inputs[count].mi.dwExtraInfo = kInjectedExtraInfo;
+            count++;
+        }
+        if (hDelta != 0) {
+            inputs[count].type = INPUT_MOUSE;
+            inputs[count].mi.dwFlags = MOUSEEVENTF_HWHEEL;
+            inputs[count].mi.mouseData = static_cast<DWORD>(hDelta);
+            inputs[count].mi.dwExtraInfo = kInjectedExtraInfo;
+            count++;
+        }
+
+        if (count > 0) {
+            SendInput(count, inputs, sizeof(INPUT));
+        }
+    }
+
+    void ScheduleTimer(LONGLONG delay100ns) {
+        if (!timer_) {
+            return;
+        }
+        LARGE_INTEGER due{};
+        due.QuadPart = -std::max<LONGLONG>(delay100ns, 1);
+        SetWaitableTimer(timer_, &due, 0, nullptr, nullptr, FALSE);
+    }
+
+    void StopTimer() {
+        if (timer_) {
+            CancelWaitableTimer(timer_);
+        }
+        animating_ = false;
+    }
+};
+
+////////////////////////////////////////////////////////////////////////////////
+// Worker Thread, Low-Level Mouse Hook & Window Host
+
+constexpr WCHAR kWindowClassName[] = L"WindhawkSmoothScrollHost_" WH_MOD_ID;
+
+HANDLE g_physicsThread = nullptr;
+HANDLE g_physicsReadyEvent = nullptr;
+HWND g_physicsHwnd = nullptr;
+bool g_physicsInitOk = false;
+
+HANDLE g_hookThread = nullptr;
+HANDLE g_hookReadyEvent = nullptr;
+DWORD g_hookThreadId = 0;
+HHOOK g_mouseHook = nullptr;
+bool g_hookInitOk = false;
+
+SmoothScrollController* g_controller = nullptr;
+
+LRESULT CALLBACK LowLevelMouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
+    if (nCode == HC_ACTION &&
+        (wParam == WM_MOUSEWHEEL || wParam == WM_MOUSEHWHEEL) &&
+        g_controller && g_physicsHwnd) {
+        const auto* hs = reinterpret_cast<const MSLLHOOKSTRUCT*>(lParam);
+        // Never intercept our own (or another injector's) wheel events
+        if ((hs->flags & LLMHF_INJECTED) ||
+            hs->dwExtraInfo == kInjectedExtraInfo) {
+            return CallNextHookEx(g_mouseHook, nCode, wParam, lParam);
+        }
+
+        const SHORT rawDelta = static_cast<SHORT>(HIWORD(hs->mouseData));
+        // Pass through zero deltas and Precision Touchpad / sub-detent streams
+        if (rawDelta == 0 || (rawDelta % WHEEL_DELTA) != 0) {
+            return CallNextHookEx(g_mouseHook, nCode, wParam, lParam);
+        }
+
+        if (g_controller->ShouldBypassHook(hs->pt)) {
+            return CallNextHookEx(g_mouseHook, nCode, wParam, lParam);
+        }
+
+        bool horizontal = (wParam == WM_MOUSEHWHEEL);
+        SHORT effectiveDelta = rawDelta;
+        if (!horizontal && g_controller->IsShiftHorizontalEnabled() &&
+            (GetAsyncKeyState(VK_SHIFT) & 0x8000)) {
+            horizontal = true;
+            // Shift + Wheel Down (rawDelta < 0) scrolls right (HWHEEL > 0)
+            effectiveDelta =
+                rawDelta == -32768 ? 32767 : static_cast<SHORT>(-rawDelta);
+        }
+
+        const WPARAM packedAxis = horizontal ? 1 : 0;
+        const LPARAM packedDelta =
+            static_cast<LPARAM>(static_cast<USHORT>(effectiveDelta));
+        if (PostMessageW(g_physicsHwnd, WM_APP_WHEEL_TICK, packedAxis,
+                         packedDelta)) {
+            return 1;
+        }
+    }
+    return CallNextHookEx(g_mouseHook, nCode, wParam, lParam);
+}
+
+LRESULT CALLBACK PhysicsWindowProc(HWND hwnd,
+                                   UINT msg,
+                                   WPARAM wParam,
+                                   LPARAM lParam) {
+    switch (msg) {
+        case WM_APP_WHEEL_TICK:
+            if (g_controller) {
+                POINT pt{};
+                GetCursorPos(&pt);
+                const bool horizontal = (wParam != 0);
+                const SHORT delta =
+                    static_cast<SHORT>(static_cast<USHORT>(lParam));
+                g_controller->OnWheelTick(horizontal, delta, pt);
+            }
+            return 0;
+
+        case WM_APP_SETTINGS_CHANGED: {
+            std::unique_ptr<ModSettings> next(
+                reinterpret_cast<ModSettings*>(lParam));
+            if (g_controller && next) {
+                g_controller->OnSettingsChanged(*next);
+            }
+            return 0;
+        }
+
+        case WM_CLOSE:
+            DestroyWindow(hwnd);
+            return 0;
+
+        case WM_DESTROY:
+            PostQuitMessage(0);
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+DWORD WINAPI HookThreadProc(LPVOID) {
+    // Ensure a message queue exists before Signalling or SetWindowsHookEx
+    MSG dummy{};
+    PeekMessageW(&dummy, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
+
+    HINSTANCE inst = GetModuleHandleW(nullptr);
+    g_mouseHook = SetWindowsHookExW(WH_MOUSE_LL, LowLevelMouseProc, inst, 0);
+    if (!g_mouseHook) {
+        Wh_Log(L"SetWindowsHookExW(WH_MOUSE_LL) failed: %lu", GetLastError());
+        SetEvent(g_hookReadyEvent);
+        return 1;
+    }
+
+    g_hookInitOk = true;
+    SetEvent(g_hookReadyEvent);
+
+    // Dedicated hook pump: never calls SendInput or blocks on timers
+    MSG msg{};
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    if (g_mouseHook) {
+        UnhookWindowsHookEx(g_mouseHook);
+        g_mouseHook = nullptr;
+    }
+    return 0;
+}
+
+DWORD WINAPI PhysicsThreadProc(LPVOID param) {
+    std::unique_ptr<ModSettings> initialSettings(
+        reinterpret_cast<ModSettings*>(param));
+
+    SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
+    HINSTANCE inst = GetModuleHandleW(nullptr);
+    WNDCLASSEXW wc = {};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = PhysicsWindowProc;
+    wc.hInstance = inst;
+    wc.lpszClassName = kWindowClassName;
+    if (!RegisterClassExW(&wc)) {
+        Wh_Log(L"RegisterClassExW failed: %lu", GetLastError());
+        SetEvent(g_physicsReadyEvent);
+        return 1;
+    }
+
+    HWND hwnd = CreateWindowExW(0, kWindowClassName, L"", 0, 0, 0, 0, 0,
+                                HWND_MESSAGE, nullptr, inst, nullptr);
+    if (!hwnd) {
+        Wh_Log(L"CreateWindowExW failed: %lu", GetLastError());
+        UnregisterClassW(kWindowClassName, inst);
+        SetEvent(g_physicsReadyEvent);
+        return 1;
+    }
+
+    SmoothScrollController controller;
+    controller.SetSettings(*initialSettings);
+    initialSettings.reset();
+
+    if (!controller.Init(IsCurrentProcessElevated())) {
+        DestroyWindow(hwnd);
+        UnregisterClassW(kWindowClassName, inst);
+        SetEvent(g_physicsReadyEvent);
+        return 1;
+    }
+
+    g_controller = &controller;
+    g_physicsHwnd = hwnd;
+    g_physicsInitOk = true;
+    SetEvent(g_physicsReadyEvent);
+
+    const HANDLE timer = controller.TimerHandle();
+    bool running = true;
+    while (running) {
+        MSG msg{};
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) {
+                running = false;
+                break;
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        if (!running) {
+            break;
+        }
+        const DWORD waitRes = MsgWaitForMultipleObjectsEx(
+            1, &timer, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        if (waitRes == WAIT_OBJECT_0) {
+            controller.OnTimer();
+        } else if (waitRes != WAIT_OBJECT_0 + 1) {
+            break;
+        }
+    }
+
+    g_physicsHwnd = nullptr;
+    g_controller = nullptr;
+    controller.Shutdown();
+    UnregisterClassW(kWindowClassName, inst);
+    return 0;
+}
+
+}  // namespace
+
+////////////////////////////////////////////////////////////////////////////////
+// Windhawk Tool Mod Callbacks
+
+BOOL WhTool_ModInit() {
+    g_physicsReadyEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    g_hookReadyEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!g_physicsReadyEvent || !g_hookReadyEvent) {
+        if (g_physicsReadyEvent) {
+            CloseHandle(g_physicsReadyEvent);
+            g_physicsReadyEvent = nullptr;
+        }
+        if (g_hookReadyEvent) {
+            CloseHandle(g_hookReadyEvent);
+            g_hookReadyEvent = nullptr;
+        }
+        return FALSE;
+    }
+
+    auto* initialSettings = new ModSettings(LoadModSettings());
+    g_physicsInitOk = false;
+    g_physicsThread =
+        CreateThread(nullptr, 0, PhysicsThreadProc, initialSettings, 0, nullptr);
+    if (!g_physicsThread) {
+        delete initialSettings;
+        CloseHandle(g_physicsReadyEvent);
+        CloseHandle(g_hookReadyEvent);
+        g_physicsReadyEvent = nullptr;
+        g_hookReadyEvent = nullptr;
+        return FALSE;
+    }
+
+    WaitForSingleObject(g_physicsReadyEvent, INFINITE);
+    CloseHandle(g_physicsReadyEvent);
+    g_physicsReadyEvent = nullptr;
+
+    if (!g_physicsInitOk) {
+        WaitForSingleObject(g_physicsThread, INFINITE);
+        CloseHandle(g_physicsThread);
+        g_physicsThread = nullptr;
+        CloseHandle(g_hookReadyEvent);
+        g_hookReadyEvent = nullptr;
+        return FALSE;
+    }
+
+    g_hookInitOk = false;
+    g_hookThread = CreateThread(nullptr, 0, HookThreadProc, nullptr, 0,
+                                &g_hookThreadId);
+    if (!g_hookThread) {
+        CloseHandle(g_hookReadyEvent);
+        g_hookReadyEvent = nullptr;
+        PostMessageW(g_physicsHwnd, WM_CLOSE, 0, 0);
+        WaitForSingleObject(g_physicsThread, INFINITE);
+        CloseHandle(g_physicsThread);
+        g_physicsThread = nullptr;
+        return FALSE;
+    }
+
+    WaitForSingleObject(g_hookReadyEvent, INFINITE);
+    CloseHandle(g_hookReadyEvent);
+    g_hookReadyEvent = nullptr;
+
+    if (!g_hookInitOk) {
+        WaitForSingleObject(g_hookThread, INFINITE);
+        CloseHandle(g_hookThread);
+        g_hookThread = nullptr;
+        g_hookThreadId = 0;
+        PostMessageW(g_physicsHwnd, WM_CLOSE, 0, 0);
+        WaitForSingleObject(g_physicsThread, INFINITE);
+        CloseHandle(g_physicsThread);
+        g_physicsThread = nullptr;
+        return FALSE;
+    }
+
+    Wh_Log(L"Smooth Scroll initialized");
+    return TRUE;
+}
+
+void WhTool_ModSettingsChanged() {
+    if (!g_physicsHwnd) {
+        return;
+    }
+    auto* next = new ModSettings(LoadModSettings());
+    if (!PostMessageW(g_physicsHwnd, WM_APP_SETTINGS_CHANGED, 0,
+                      reinterpret_cast<LPARAM>(next))) {
+        delete next;
+    }
+}
+
+void WhTool_ModUninit() {
+    if (g_hookThreadId != 0) {
+        PostThreadMessageW(g_hookThreadId, WM_QUIT, 0, 0);
+    }
+    if (g_hookThread) {
+        WaitForSingleObject(g_hookThread, 5000);
+        CloseHandle(g_hookThread);
+        g_hookThread = nullptr;
+        g_hookThreadId = 0;
+    }
+    if (g_physicsHwnd) {
+        PostMessageW(g_physicsHwnd, WM_CLOSE, 0, 0);
+    }
+    if (g_physicsThread) {
+        WaitForSingleObject(g_physicsThread, 5000);
+        CloseHandle(g_physicsThread);
+        g_physicsThread = nullptr;
+    }
+    Wh_Log(L"Smooth Scroll uninitialized");
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Windhawk Tool Mod Process Runner
+
+bool g_isToolModProcessLauncher = false;
+HANDLE g_toolModProcessMutex = nullptr;
+
+void WINAPI EntryPoint_Hook() {
+    Wh_Log(L">");
+    ExitThread(0);
+}
+
+BOOL Wh_ModInit() {
+    DWORD sessionId = 0;
+    if (ProcessIdToSessionId(GetCurrentProcessId(), &sessionId) &&
+        sessionId == 0) {
+        return FALSE;
+    }
+
+    bool isExcluded = false;
+    bool isToolModProcess = false;
+    bool isCurrentToolModProcess = false;
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (!argv) {
+        return FALSE;
+    }
+
+    for (int i = 1; i < argc; i++) {
+        if (wcscmp(argv[i], L"-service") == 0 ||
+            wcscmp(argv[i], L"-service-start") == 0 ||
+            wcscmp(argv[i], L"-service-stop") == 0) {
+            isExcluded = true;
+            break;
+        }
+    }
+
+    for (int i = 1; i < argc - 1; i++) {
+        if (wcscmp(argv[i], L"-tool-mod") == 0) {
+            isToolModProcess = true;
+            if (wcscmp(argv[i + 1], WH_MOD_ID) == 0) {
+                isCurrentToolModProcess = true;
+            }
+            break;
+        }
+    }
+
+    LocalFree(argv);
+
+    if (isExcluded) {
+        return FALSE;
+    }
+
+    if (isCurrentToolModProcess) {
+        g_toolModProcessMutex =
+            CreateMutexW(nullptr, TRUE, L"windhawk-tool-mod_" WH_MOD_ID);
+        if (!g_toolModProcessMutex || GetLastError() == ERROR_ALREADY_EXISTS) {
+            ExitProcess(1);
+        }
+
+        if (!WhTool_ModInit()) {
+            ExitProcess(1);
+        }
+
+        auto* dosHeader =
+            reinterpret_cast<IMAGE_DOS_HEADER*>(GetModuleHandleW(nullptr));
+        auto* ntHeaders = reinterpret_cast<IMAGE_NT_HEADERS*>(
+            reinterpret_cast<BYTE*>(dosHeader) + dosHeader->e_lfanew);
+        void* entryPoint = reinterpret_cast<BYTE*>(dosHeader) +
+                           ntHeaders->OptionalHeader.AddressOfEntryPoint;
+
+        Wh_SetFunctionHook(entryPoint, reinterpret_cast<void*>(EntryPoint_Hook),
+                           nullptr);
+        return TRUE;
+    }
+
+    if (isToolModProcess) {
+        return FALSE;
+    }
+
+    g_isToolModProcessLauncher = true;
+    return TRUE;
+}
+
+void Wh_ModAfterInit() {
+    if (!g_isToolModProcessLauncher) {
+        return;
+    }
+
+    WCHAR currentProcessPath[MAX_PATH];
+    switch (GetModuleFileNameW(nullptr, currentProcessPath,
+                               ARRAYSIZE(currentProcessPath))) {
+        case 0:
+        case ARRAYSIZE(currentProcessPath):
+            return;
+    }
+
+    WCHAR commandLine[MAX_PATH + 64];
+    swprintf_s(commandLine, L"\"%s\" -tool-mod \"%s\"", currentProcessPath,
+               WH_MOD_ID);
+
+    HMODULE kernelModule = GetModuleHandleW(L"kernelbase.dll");
+    if (!kernelModule) {
+        kernelModule = GetModuleHandleW(L"kernel32.dll");
+        if (!kernelModule) {
+            return;
+        }
+    }
+
+    using CreateProcessInternalW_t = BOOL(WINAPI*)(
+        HANDLE, LPCWSTR, LPWSTR, LPSECURITY_ATTRIBUTES, LPSECURITY_ATTRIBUTES,
+        BOOL, DWORD, LPVOID, LPCWSTR, LPSTARTUPINFOW, LPPROCESS_INFORMATION,
+        PHANDLE);
+    auto pCreateProcessInternalW = reinterpret_cast<CreateProcessInternalW_t>(
+        GetProcAddress(kernelModule, "CreateProcessInternalW"));
+    if (!pCreateProcessInternalW) {
+        return;
+    }
+
+    STARTUPINFOW si = {};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_FORCEOFFFEEDBACK;
+    PROCESS_INFORMATION pi{};
+    if (pCreateProcessInternalW(nullptr, currentProcessPath, commandLine,
+                                nullptr, nullptr, FALSE, NORMAL_PRIORITY_CLASS,
+                                nullptr, nullptr, &si, &pi, nullptr)) {
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+    }
+}
+
+void Wh_ModSettingsChanged() {
+    if (g_isToolModProcessLauncher) {
+        return;
+    }
+    WhTool_ModSettingsChanged();
+}
+
+void Wh_ModUninit() {
+    if (g_isToolModProcessLauncher) {
+        return;
+    }
+    WhTool_ModUninit();
+    ExitProcess(0);
+}

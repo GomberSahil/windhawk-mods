@@ -953,7 +953,10 @@ bool RefreshMonitorAndFullscreenState() {
 
     struct EnumFsCtx {
         std::vector<MonitorSnapshot>* mons;
-    } ctx{&next};
+        std::vector<std::wstring>* fsReasons;
+    };
+    std::vector<std::wstring> fsReasons(next.size());
+    EnumFsCtx ctx{&next, &fsReasons};
 
     EnumWindows(
         [](HWND hWnd, LPARAM lParam) -> BOOL {
@@ -961,6 +964,11 @@ bool RefreshMonitorAndFullscreenState() {
             int idx = -1;
             if (IsFullscreenCoverWindow(hWnd, *c->mons, idx) && idx >= 0) {
                 (*c->mons)[idx].hasFullscreen = true;
+                if ((*c->fsReasons)[idx].empty()) {
+                    WCHAR cls[64]{};
+                    GetClassNameW(hWnd, cls, ARRAYSIZE(cls));
+                    (*c->fsReasons)[idx] = cls;
+                }
             }
             return TRUE;
         },
@@ -982,6 +990,14 @@ bool RefreshMonitorAndFullscreenState() {
             }
         }
         if (changed) {
+            std::wstring summary;
+            for (size_t i = 0; i < next.size(); i++) {
+                if (i > 0) summary += L" | ";
+                summary += L"Mon" + std::to_wstring(next[i].displayNumber) +
+                           L"(fs=" + (next[i].hasFullscreen ? L"1:" + fsReasons[i] : L"0") +
+                           L")";
+            }
+            Wh_Log(L"Better Media Player: Monitors -> %s", summary.c_str());
             g_monitors = std::move(next);
             g_monitorRoutingVersion.fetch_add(1, std::memory_order_release);
         }
@@ -3781,10 +3797,25 @@ XamlRoot XamlRootFromTaskbarHostSharedPtr(void* taskbarHostSharedPtr[2]) {
     return result;
 }
 
+bool IsReadableMemoryRange(void const* ptr, size_t size) {
+    if (!ptr) return false;
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(ptr, &mbi, sizeof(mbi)) == 0) return false;
+    if (mbi.State != MEM_COMMIT) return false;
+    constexpr DWORD kReadable = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
+                                PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE |
+                                PAGE_EXECUTE_WRITECOPY;
+    if ((mbi.Protect & kReadable) == 0 || (mbi.Protect & PAGE_GUARD) != 0)
+        return false;
+    uintptr_t end = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+    return reinterpret_cast<uintptr_t>(ptr) + size <= end;
+}
+
 void* FindInterfacePtrInBand(void* taskBand, void* expectedVftable) {
     if (!taskBand || !expectedVftable) return nullptr;
     void** cur = reinterpret_cast<void**>(taskBand);
-    for (int i = 0; i < 20; i++, cur++) {
+    for (int i = 0; i < 48; i++, cur++) {
+        if (!IsReadableMemoryRange(cur, sizeof(void*))) return nullptr;
         if (*cur == expectedVftable) return cur;
     }
     return nullptr;
@@ -3804,16 +3835,32 @@ XamlRoot GetTaskbarXamlRoot(HWND hTaskbarWnd) {
 }
 
 XamlRoot GetSecondaryTaskbarXamlRoot(HWND hSecondaryTaskbarWnd) {
-    HWND hTaskSwWnd =
-        FindWindowExW(hSecondaryTaskbarWnd, nullptr, L"WorkerW", nullptr);
-    if (!hTaskSwWnd) return nullptr;
-    void* taskBand = reinterpret_cast<void*>(GetWindowLongPtrW(hTaskSwWnd, 0));
-    void* sitePtr = FindInterfacePtrInBand(
-        taskBand, CSecondaryTaskBand_ITaskListWndSite_vftable);
-    if (!sitePtr || !CSecondaryTaskBand_GetTaskbarHost_Original) return nullptr;
-    void* ptrs[2]{};
-    CSecondaryTaskBand_GetTaskbarHost_Original(sitePtr, ptrs);
-    return XamlRootFromTaskbarHostSharedPtr(ptrs);
+    HWND hWorker = nullptr;
+    int workerIdx = 0;
+    while ((hWorker = FindWindowExW(hSecondaryTaskbarWnd, hWorker, L"WorkerW",
+                                    nullptr)) != nullptr) {
+        workerIdx++;
+        void* taskBand =
+            reinterpret_cast<void*>(GetWindowLongPtrW(hWorker, 0));
+        void* sitePtr = FindInterfacePtrInBand(
+            taskBand, CSecondaryTaskBand_ITaskListWndSite_vftable);
+        if (sitePtr && CSecondaryTaskBand_GetTaskbarHost_Original) {
+            void* ptrs[2]{};
+            CSecondaryTaskBand_GetTaskbarHost_Original(sitePtr, ptrs);
+            if (auto xr = XamlRootFromTaskbarHostSharedPtr(ptrs)) {
+                return xr;
+            }
+        }
+    }
+    static bool s_loggedSecFail = false;
+    if (!s_loggedSecFail) {
+        s_loggedSecFail = true;
+        Wh_Log(L"Better Media Player: GetSecondaryTaskbarXamlRoot failed hwnd=%p workers=%d symVft=%p symHost=%p",
+               hSecondaryTaskbarWnd, workerIdx,
+               CSecondaryTaskBand_ITaskListWndSite_vftable,
+               (void*)CSecondaryTaskBand_GetTaskbarHost_Original);
+    }
+    return nullptr;
 }
 
 FrameworkElement FindChildByName(DependencyObject const& root, PCWSTR name,
@@ -3855,14 +3902,22 @@ Controls::Grid FindTaskbarRootGrid(FrameworkElement const& root) {
         root.Name() == L"TaskbarFrame") {
         tf = root;
     } else {
-        tf = FindChildByClassName(root, L"Taskbar.TaskbarFrame", 12);
+        tf = FindChildByClassName(root, L"Taskbar.TaskbarFrame", 16);
     }
     if (tf) {
-        if (auto g = FindChildByName(tf, L"RootGrid", 12).try_as<Controls::Grid>()) {
+        if (auto g = FindChildByName(tf, L"RootGrid", 16).try_as<Controls::Grid>()) {
             return g;
         }
     }
-    return FindChildByName(root, L"RootGrid", 16).try_as<Controls::Grid>();
+    if (auto repeater = FindChildByName(root, L"TaskbarFrameRepeater", 20)) {
+        for (auto up = Media::VisualTreeHelper::GetParent(repeater); up;
+             up = Media::VisualTreeHelper::GetParent(up)) {
+            if (auto g = up.try_as<Controls::Grid>()) {
+                return g;
+            }
+        }
+    }
+    return FindChildByName(root, L"RootGrid", 20).try_as<Controls::Grid>();
 }
 
 FrameworkElement FindTrayFrameGrid(FrameworkElement const& root) {
@@ -5530,14 +5585,24 @@ void AttachWidgetToTaskbar(FrameworkElement const& root,
             double trayOffset = 12.0;
             if (auto tray = FindTrayFrameGrid(root)) {
                 trayOffset += tray.ActualWidth();
-            } else if (auto clock = FindChildByName(root, L"ClockButton", 16)) {
+            } else if (auto clock = FindChildByName(root, L"ClockButton", 20)) {
                 trayOffset += clock.ActualWidth();
             }
             widget.Margin({4, 4, trayOffset, 4});
         }
+        int cols = (int)rootGrid.ColumnDefinitions().Size();
+        int rows = (int)rootGrid.RowDefinitions().Size();
         Controls::Grid::SetColumn(widget, 0);
+        Controls::Grid::SetColumnSpan(widget, std::max(1, cols));
+        Controls::Grid::SetRow(widget, 0);
+        Controls::Grid::SetRowSpan(widget, std::max(1, rows));
         Controls::Canvas::SetZIndex(widget, 8);
         rootGrid.Children().Append(widget);
+        Wh_Log(L"Better Media Player: Attached %s to RootGrid (cols=%d rows=%d align=%d)",
+               widget.Name().c_str(), cols, rows, (int)fallbackAlign);
+    } else {
+        Wh_Log(L"Better Media Player: AttachWidgetToTaskbar found NO RootGrid for %s (root=%s)",
+               widget.Name().c_str(), winrt::get_class_name(root).c_str());
     }
 }
 
@@ -5655,6 +5720,9 @@ void EnsureTaskbarUiCreated(HWND hWnd, bool isSecondary, XamlRoot const& xr) {
     Settings s = GetSettingsSnapshot();
 
     if (!ui.playerBorder) {
+        Wh_Log(L"Better Media Player: Creating UI hwnd=%p secondary=%d root=%s",
+               hWnd, isSecondary ? 1 : 0,
+               winrt::get_class_name(root).c_str());
         SweepModElements(root);
         BuildPlayerWidget(ui, s);
         BuildLyricsWidget(ui, s);

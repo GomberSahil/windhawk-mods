@@ -141,6 +141,12 @@ A lightweight, event-driven Windows 11 taskbar media player and synced lyrics ba
   - off: Disabled
 - showArtist: true
   $name: Show artist / time subtitle
+- taskbarSeek10Mode: show
+  $name: Show -10s / +10s seek buttons
+  $description: Controls where the -10s and +10s jump buttons appear.
+  $options:
+  - show: Show on taskbar & popup (recommended)
+  - popup_only: Show in Media Overview popup only
 - backgroundStyle: subtle
   $name: Widget background style
   $options:
@@ -293,6 +299,7 @@ struct Settings {
     bool showAlbumArt = true;
     bool fetchArtworkOnline = true;
     bool showArtist = true;
+    bool showTaskbarSeek10 = true;
     BgStyle backgroundStyle = BgStyle::Subtle;
 };
 
@@ -3500,6 +3507,18 @@ void SendPlayerSeekSeconds(double targetSec) {
     }
 }
 
+void SendPlayerSeekDelta(double deltaSec) {
+    MediaState st = GetMediaStateSnapshot();
+    if (st.source == MediaSourceKind::None) return;
+    double cur = ComputeLivePositionSec(st);
+    double target = cur + deltaSec;
+    if (target < 0.0) target = 0.0;
+    if (st.durationSec > 0.0 && target > st.durationSec) {
+        target = st.durationSec;
+    }
+    SendPlayerSeekSeconds(target);
+}
+
 void SendQueueItemActivate(QueueItem const& item) {
     MediaState st = GetMediaStateSnapshot();
     if (st.queueSource == L"YouTube Music") {
@@ -3976,12 +3995,15 @@ struct TaskbarUiInstance {
     Controls::Border artBorder{nullptr};
     Controls::Image artImage{nullptr};
     Controls::FontIcon artPlaceholder{nullptr};
+    Controls::StackPanel infoStack{nullptr};
     Controls::TextBlock titleText{nullptr};
     Controls::TextBlock artistText{nullptr};
+    Controls::Button seekBack10Btn{nullptr};
     Controls::Button prevBtn{nullptr};
     Controls::Button playPauseBtn{nullptr};
     Controls::FontIcon playPauseIcon{nullptr};
     Controls::Button nextBtn{nullptr};
+    Controls::Button seekFwd10Btn{nullptr};
 
     // Lyrics Pill
     Controls::Border lyricsBorder{nullptr};
@@ -5090,14 +5112,20 @@ void ShowMediaInfoFlyout(TaskbarUiInstance& ui,
     seekHit.PointerReleased(finishSeek);
     seekHit.PointerCanceled(finishSeek);
 
-    // Transport Controls Row: Prev + Big White Circle Play/Pause + Next
+    // Transport Controls Row: -10s + Prev + Big White Circle Play/Pause + Next + +10s
     Controls::StackPanel ctrlRow;
     ctrlRow.Orientation(Controls::Orientation::Horizontal);
     ctrlRow.HorizontalAlignment(HorizontalAlignment::Center);
     ctrlRow.Margin({0, 2, 0, 2});
 
+    auto pBack10 = MakeIconButton(L"\uED3C", 38, 17, true);
+    pBack10.Margin({0, 0, 8, 0});
+    Controls::ToolTip back10Tip;
+    back10Tip.Content(winrt::box_value(L"-10 seconds"));
+    Controls::ToolTipService::SetToolTip(pBack10, back10Tip);
+
     auto pPrev = MakeIconButton(L"\uE892", 42, 18, true);
-    pPrev.Margin({0, 0, 18, 0});
+    pPrev.Margin({0, 0, 12, 0});
 
     Controls::Button pPlay;
     pPlay.Width(52);
@@ -5115,15 +5143,25 @@ void ShowMediaInfoFlyout(TaskbarUiInstance& ui,
     pPlay.Content(playGlyph);
 
     auto pNext = MakeIconButton(L"\uE893", 42, 18, true);
-    pNext.Margin({18, 0, 0, 0});
+    pNext.Margin({12, 0, 0, 0});
 
+    auto pFwd10 = MakeIconButton(L"\uED3D", 38, 17, true);
+    pFwd10.Margin({8, 0, 0, 0});
+    Controls::ToolTip fwd10Tip;
+    fwd10Tip.Content(winrt::box_value(L"+10 seconds"));
+    Controls::ToolTipService::SetToolTip(pFwd10, fwd10Tip);
+
+    pBack10.Click([](auto const&, auto const&) { SendPlayerSeekDelta(-10.0); });
     pPrev.Click([](auto const&, auto const&) { SendPlayerPrev(); });
     pPlay.Click([](auto const&, auto const&) { SendPlayerPlayPause(); });
     pNext.Click([](auto const&, auto const&) { SendPlayerNext(); });
+    pFwd10.Click([](auto const&, auto const&) { SendPlayerSeekDelta(10.0); });
 
+    ctrlRow.Children().Append(pBack10);
     ctrlRow.Children().Append(pPrev);
     ctrlRow.Children().Append(pPlay);
     ctrlRow.Children().Append(pNext);
+    ctrlRow.Children().Append(pFwd10);
     mainView.Children().Append(ctrlRow);
 
     // 2. Inline Queue View (toggled by `>` chevron next to title)
@@ -5261,7 +5299,8 @@ void BuildPlayerWidget(TaskbarUiInstance& ui, Settings const& s) {
     Controls::StackPanel infoStack;
     infoStack.VerticalAlignment(VerticalAlignment::Center);
     infoStack.Margin({0, 0, 6, 0});
-    infoStack.MaxWidth((double)std::max(80, s.playerMaxWidth - 140));
+    infoStack.MaxWidth((double)std::max(80,
+        s.playerMaxWidth - (s.showTaskbarSeek10 ? 185 : 140)));
 
     Controls::TextBlock titleTb;
     titleTb.FontSize(12.5);
@@ -5278,20 +5317,38 @@ void BuildPlayerWidget(TaskbarUiInstance& ui, Settings const& s) {
     infoStack.Children().Append(titleTb);
     infoStack.Children().Append(artistTb);
 
-    // Controls: Prev, Play/Pause, Next
+    // Controls: -10s, Prev, Play/Pause, Next, +10s
+    auto back10Btn = MakeIconButton(L"\uED3C", 24, 12);
     auto prevBtn = MakeIconButton(L"\uE892", 26, 12);
     auto playBtn = MakeIconButton(L"\uE768", 28, 13);
     auto nextBtn = MakeIconButton(L"\uE893", 26, 12);
+    auto fwd10Btn = MakeIconButton(L"\uED3D", 24, 12);
 
+    Controls::ToolTip tbBack10Tip;
+    tbBack10Tip.Content(winrt::box_value(L"-10 seconds"));
+    Controls::ToolTipService::SetToolTip(back10Btn, tbBack10Tip);
+    Controls::ToolTip tbFwd10Tip;
+    tbFwd10Tip.Content(winrt::box_value(L"+10 seconds"));
+    Controls::ToolTipService::SetToolTip(fwd10Btn, tbFwd10Tip);
+
+    if (!s.showTaskbarSeek10) {
+        back10Btn.Visibility(Visibility::Collapsed);
+        fwd10Btn.Visibility(Visibility::Collapsed);
+    }
+
+    back10Btn.Click([](auto const&, auto const&) { SendPlayerSeekDelta(-10.0); });
     prevBtn.Click([](auto const&, auto const&) { SendPlayerPrev(); });
     playBtn.Click([](auto const&, auto const&) { SendPlayerPlayPause(); });
     nextBtn.Click([](auto const&, auto const&) { SendPlayerNext(); });
+    fwd10Btn.Click([](auto const&, auto const&) { SendPlayerSeekDelta(10.0); });
 
     row.Children().Append(artBorder);
     row.Children().Append(infoStack);
+    row.Children().Append(back10Btn);
     row.Children().Append(prevBtn);
     row.Children().Append(playBtn);
     row.Children().Append(nextBtn);
+    row.Children().Append(fwd10Btn);
     border.Child(row);
 
     HWND hWndKey = ui.hWnd;
@@ -5323,12 +5380,15 @@ void BuildPlayerWidget(TaskbarUiInstance& ui, Settings const& s) {
     ui.artBorder = artBorder;
     ui.artImage = artImg;
     ui.artPlaceholder = placeholder;
+    ui.infoStack = infoStack;
     ui.titleText = titleTb;
     ui.artistText = artistTb;
+    ui.seekBack10Btn = back10Btn;
     ui.prevBtn = prevBtn;
     ui.playPauseBtn = playBtn;
     ui.playPauseIcon = playBtn.Content().try_as<Controls::FontIcon>();
     ui.nextBtn = nextBtn;
+    ui.seekFwd10Btn = fwd10Btn;
 }
 
 void BuildLyricsWidget(TaskbarUiInstance& ui, Settings const& s) {
@@ -5813,6 +5873,18 @@ void RefreshSingleUi(TaskbarUiInstance& ui) {
                                               : Visibility::Collapsed);
         ui.playerBorder.MaxWidth((double)std::clamp(s.playerMaxWidth, 160, 600));
     }
+    if (ui.infoStack) {
+        ui.infoStack.MaxWidth((double)std::max(80,
+            s.playerMaxWidth - (s.showTaskbarSeek10 ? 185 : 140)));
+    }
+    if (ui.seekBack10Btn) {
+        ui.seekBack10Btn.Visibility(s.showTaskbarSeek10 ? Visibility::Visible
+                                                        : Visibility::Collapsed);
+    }
+    if (ui.seekFwd10Btn) {
+        ui.seekFwd10Btn.Visibility(s.showTaskbarSeek10 ? Visibility::Visible
+                                                       : Visibility::Collapsed);
+    }
     if (ui.lyricsBorder) {
         ui.lyricsBorder.Visibility(showLyrics ? Visibility::Visible
                                               : Visibility::Collapsed);
@@ -6230,6 +6302,7 @@ void LoadSettings() {
     next.showAlbumArt = Wh_GetIntSetting(L"showAlbumArt") != 0;
     next.fetchArtworkOnline = (getStr(L"artworkOnlineMode") != L"off");
     next.showArtist = Wh_GetIntSetting(L"showArtist") != 0;
+    next.showTaskbarSeek10 = (getStr(L"taskbarSeek10Mode") != L"popup_only");
     Wh_Log(L"Better Media Player: Settings showAlbumArt=%d fetchArtworkOnline=%d enableNeteaseLyrics=%d",
            next.showAlbumArt ? 1 : 0, next.fetchArtworkOnline ? 1 : 0,
            next.enableNeteaseLyrics ? 1 : 0);

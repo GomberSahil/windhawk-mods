@@ -1095,15 +1095,31 @@ HttpResponse HttpGet(std::wstring_view host,
                      std::wstring_view extraHeaders = L"") {
     HttpResponse resp;
     HINTERNET hSession = WinHttpOpen(
-        L"BetterMediaPlayer/1.0 (Windhawk)", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+        L"BetterMediaPlayer/1.0 (Windhawk)", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
         WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!hSession) return resp;
+    if (!hSession) {
+        hSession = WinHttpOpen(L"BetterMediaPlayer/1.0 (Windhawk)",
+                               WINHTTP_ACCESS_TYPE_NO_PROXY,
+                               WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS,
+                               0);
+    }
+    if (!hSession) {
+        if (host != L"127.0.0.1") {
+            Wh_Log(L"Better Media Player: WinHttpOpen failed err=%lu",
+                   GetLastError());
+        }
+        return resp;
+    }
 
     WinHttpSetTimeouts(hSession, timeoutMs, timeoutMs, timeoutMs, timeoutMs);
 
     std::wstring hostStr(host);
     HINTERNET hConnect = WinHttpConnect(hSession, hostStr.c_str(), port, 0);
     if (!hConnect) {
+        if (host != L"127.0.0.1") {
+            Wh_Log(L"Better Media Player: WinHttpConnect(%s) failed err=%lu",
+                   hostStr.c_str(), GetLastError());
+        }
         WinHttpCloseHandle(hSession);
         return resp;
     }
@@ -1114,14 +1130,19 @@ HttpResponse HttpGet(std::wstring_view host,
         hConnect, L"GET", pathStr.c_str(), nullptr, WINHTTP_NO_REFERER,
         WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
     if (!hRequest) {
+        if (host != L"127.0.0.1") {
+            Wh_Log(L"Better Media Player: WinHttpOpenRequest(%s) failed err=%lu",
+                   hostStr.c_str(), GetLastError());
+        }
         WinHttpCloseHandle(hConnect);
         WinHttpCloseHandle(hSession);
         return resp;
     }
 
-    LPCWSTR hdrs = extraHeaders.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS
-                                        : extraHeaders.data();
-    DWORD hdrLen = extraHeaders.empty() ? 0 : (DWORD)extraHeaders.size();
+    std::wstring hdrCopy(extraHeaders);
+    LPCWSTR hdrs = hdrCopy.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS
+                                   : hdrCopy.c_str();
+    DWORD hdrLen = hdrCopy.empty() ? 0 : (DWORD)hdrCopy.size();
 
     if (WinHttpSendRequest(hRequest, hdrs, hdrLen, WINHTTP_NO_REQUEST_DATA, 0,
                            0, 0) &&
@@ -1142,11 +1163,15 @@ HttpResponse HttpGet(std::wstring_view host,
             if (WinHttpReadData(hRequest, chunk.data(), avail, &read) &&
                 read > 0) {
                 resp.body.append(chunk.data(), read);
-                if (resp.body.size() > 1024 * 1024) break;
+                // LRCLIB /api/search responses include large lyricsfile YAML blocks.
+                if (resp.body.size() > 6 * 1024 * 1024) break;
             } else {
                 break;
             }
         }
+    } else if (host != L"127.0.0.1") {
+        Wh_Log(L"Better Media Player: HTTP GET %s failed err=%lu",
+               hostStr.c_str(), GetLastError());
     }
 
     WinHttpCloseHandle(hRequest);
@@ -1390,7 +1415,12 @@ std::wstring FoldAccentsLower(std::wstring_view input) {
         // Skip combining diacritical marks (U+0300..U+036F)
         if (ch >= 0x0300 && ch <= 0x036F) continue;
         wchar_t low = (wchar_t)std::towlower(ch);
-        if (std::iswalnum(low) || low == L' ') {
+        // Preserve non-ASCII scripts (Devanagari, Gurmukhi, Cyrillic, CJK, etc.)
+        // because C-locale std::iswalnum only reliably covers ASCII.
+        bool isNonAsciiWord = (low >= 0xC0) &&
+                              !(low >= 0x2000 && low <= 0x206F) &&
+                              !(low >= 0x3000 && low <= 0x303F);
+        if (isNonAsciiWord || std::iswalnum(low) || low == L' ') {
             out.push_back(low);
         } else {
             out.push_back(L' ');
@@ -1554,7 +1584,7 @@ void AppendLyricsCandidate(std::vector<LyricsCandidate>& pool,
     pool.push_back(std::move(c));
 }
 
-void FetchLyricsFromLrclib(std::wstring const& cleanTitle,
+bool FetchLyricsFromLrclib(std::wstring const& cleanTitle,
                            std::wstring const& cleanArtist,
                            std::wstring const& splitArtist,
                            std::wstring const& splitTitle,
@@ -1563,6 +1593,7 @@ void FetchLyricsFromLrclib(std::wstring const& cleanTitle,
                            double durationSec,
                            std::vector<LyricsCandidate>& pool,
                            std::set<std::wstring>& seenIds) {
+    bool anyHttpOk = false;
     auto collectObject = [&](JsonValue const& obj) {
         std::wstring tr = Utf8ToWide(obj.GetString("trackName"));
         std::wstring ar = Utf8ToWide(obj.GetString("artistName"));
@@ -1584,10 +1615,18 @@ void FetchLyricsFromLrclib(std::wstring const& cleanTitle,
             path += "&duration=" + std::to_string((int)std::llround(durationSec));
         }
         auto http = HttpGet(L"lrclib.net", INTERNET_DEFAULT_HTTPS_PORT,
-                            Utf8ToWide(path), true, 3800);
+                            Utf8ToWide(path), true, 6000);
+        if (http.statusCode == 200 || http.statusCode == 404) anyHttpOk = true;
         if (http.statusCode == 200) {
             auto j = JsonParser(http.body).Parse();
             if (j && j->type == JsonValue::Object) collectObject(*j);
+            else {
+                Wh_Log(L"Better Media Player: LRCLIB /api/get JSON parse failed (bytes=%zu)",
+                       http.body.size());
+            }
+        } else if (http.statusCode != 404) {
+            Wh_Log(L"Better Media Player: LRCLIB /api/get status=%d bytes=%zu",
+                   http.statusCode, http.body.size());
         }
     };
 
@@ -1596,10 +1635,19 @@ void FetchLyricsFromLrclib(std::wstring const& cleanTitle,
         if (q.empty()) return;
         std::string path = "/api/search?q=" + UrlEncode(WideToUtf8(q));
         auto http = HttpGet(L"lrclib.net", INTERNET_DEFAULT_HTTPS_PORT,
-                            Utf8ToWide(path), true, 3800);
-        if (http.statusCode != 200) return;
+                            Utf8ToWide(path), true, 6000);
+        if (http.statusCode == 200 || http.statusCode == 404) anyHttpOk = true;
+        if (http.statusCode != 200) {
+            Wh_Log(L"Better Media Player: LRCLIB /api/search('%s') status=%d bytes=%zu",
+                   q.c_str(), http.statusCode, http.body.size());
+            return;
+        }
         auto j = JsonParser(http.body).Parse();
-        if (!j || j->type != JsonValue::Array) return;
+        if (!j || j->type != JsonValue::Array) {
+            Wh_Log(L"Better Media Player: LRCLIB /api/search('%s') JSON parse failed (bytes=%zu)",
+                   q.c_str(), http.body.size());
+            return;
+        }
         for (size_t i = 0; i < j->arrVal.size() && i < 15; i++) {
             collectObject(j->arrVal[i]);
         }
@@ -1618,9 +1666,10 @@ void FetchLyricsFromLrclib(std::wstring const& cleanTitle,
         trySearch(splitArtist + L" " + splitTitle);
     }
     trySearch(effectiveTitle);
+    return anyHttpOk;
 }
 
-void FetchLyricsFromNetease(std::wstring const& cleanTitle,
+bool FetchLyricsFromNetease(std::wstring const& cleanTitle,
                             std::wstring const& effectiveArtist,
                             std::wstring const& effectiveTitle,
                             std::vector<LyricsCandidate>& pool,
@@ -1628,20 +1677,28 @@ void FetchLyricsFromNetease(std::wstring const& cleanTitle,
     std::wstring q = NormalizeSearchQuery(
         effectiveArtist.empty() ? effectiveTitle
                                 : (effectiveArtist + L" " + effectiveTitle));
-    if (q.empty()) return;
+    if (q.empty()) return false;
 
     constexpr wchar_t NE_HDRS[] =
         L"Referer: https://music.163.com/\r\nCookie: os=pc\r\n";
     std::string searchPath =
         "/api/search/get?s=" + UrlEncode(WideToUtf8(q)) + "&type=1&limit=8";
     auto http = HttpGet(L"music.163.com", INTERNET_DEFAULT_HTTPS_PORT,
-                        Utf8ToWide(searchPath), true, 3800, NE_HDRS);
-    if (http.statusCode != 200) return;
+                        Utf8ToWide(searchPath), true, 6000, NE_HDRS);
+    if (http.statusCode != 200) {
+        Wh_Log(L"Better Media Player: NetEase search('%s') status=%d bytes=%zu",
+               q.c_str(), http.statusCode, http.body.size());
+        return false;
+    }
     auto j = JsonParser(http.body).Parse();
-    if (!j || j->type != JsonValue::Object) return;
+    if (!j || j->type != JsonValue::Object) {
+        Wh_Log(L"Better Media Player: NetEase search('%s') JSON parse failed (bytes=%zu)",
+               q.c_str(), http.body.size());
+        return false;
+    }
     auto const* result = j->Get("result");
     auto const* songs = result ? result->Get("songs") : nullptr;
-    if (!songs || songs->type != JsonValue::Array) return;
+    if (!songs || songs->type != JsonValue::Array) return true;
 
     struct SongHit {
         long long id = 0;
@@ -1686,7 +1743,7 @@ void FetchLyricsFromNetease(std::wstring const& cleanTitle,
         std::string lyrPath = "/api/song/lyric?id=" + std::to_string(h.id) +
                               "&lv=-1&kv=-1&tv=-1";
         auto lyrHttp = HttpGet(L"music.163.com", INTERNET_DEFAULT_HTTPS_PORT,
-                               Utf8ToWide(lyrPath), true, 3500, NE_HDRS);
+                               Utf8ToWide(lyrPath), true, 5000, NE_HDRS);
         if (lyrHttp.statusCode != 200) continue;
         auto lj = JsonParser(lyrHttp.body).Parse();
         if (!lj || lj->type != JsonValue::Object) continue;
@@ -1698,6 +1755,7 @@ void FetchLyricsFromNetease(std::wstring const& cleanTitle,
                               lrcStr, lrcStr, L"NetEase", cleanTitle,
                               effectiveTitle, effectiveArtist);
     }
+    return true;
 }
 
 void FetchLyricsFromMusixmatch(std::wstring const& cleanTitle,
@@ -1880,6 +1938,7 @@ void TriggerLyricsFetchAsync(std::wstring const& trackKey,
                 result = std::move(*local);
             }
         }
+        bool anyRemoteOk = false;
         if (!result.found && !g_unloading.load()) {
             std::wstring cleanTitle = CleanTitleForLookup(title);
             std::wstring cleanArtist = CleanArtistForLookup(artist);
@@ -1904,20 +1963,32 @@ void TriggerLyricsFetchAsync(std::wstring const& trackKey,
                                           s.musixmatchToken, pool, seenIds);
             }
             if (s.lyricsOnlineLookup && !g_unloading.load()) {
-                FetchLyricsFromLrclib(cleanTitle, cleanArtist, splitArtist,
-                                      splitTitle, effectiveArtist,
-                                      effectiveTitle, durationSec, pool,
-                                      seenIds);
+                if (FetchLyricsFromLrclib(cleanTitle, cleanArtist, splitArtist,
+                                          splitTitle, effectiveArtist,
+                                          effectiveTitle, durationSec, pool,
+                                          seenIds)) {
+                    anyRemoteOk = true;
+                }
             }
             if (s.enableNeteaseLyrics && !g_unloading.load()) {
-                FetchLyricsFromNetease(cleanTitle, effectiveArtist,
-                                       effectiveTitle, pool, seenIds);
+                if (FetchLyricsFromNetease(cleanTitle, effectiveArtist,
+                                           effectiveTitle, pool, seenIds)) {
+                    anyRemoteOk = true;
+                }
             }
             result = FinalizeLyricsCandidates(std::move(pool), durationSec);
+            Wh_Log(L"Better Media Player: Lyrics('%s' - '%s', dur=%.0f) remoteOk=%d cands=%zu pick=%d lines=%zu src='%s'",
+                   title.c_str(), artist.c_str(), durationSec,
+                   anyRemoteOk ? 1 : 0, result.candidates.size(),
+                   result.selectedIdx, result.lines.size(),
+                   result.source.c_str());
         }
         if (g_unloading.load()) return;
 
-        PutCachedLyrics(trackKey, result);
+        // Don't poison cache with an empty result when all HTTP calls failed.
+        if (result.found || anyRemoteOk || !result.candidates.empty()) {
+            PutCachedLyrics(trackKey, result);
+        }
         if (g_lyricsRequestSeq.load() != seq) {
             // Still update if same trackKey
             std::lock_guard<std::mutex> lock(g_stateMutex);
@@ -6303,9 +6374,10 @@ void LoadSettings() {
     next.fetchArtworkOnline = (getStr(L"artworkOnlineMode") != L"off");
     next.showArtist = Wh_GetIntSetting(L"showArtist") != 0;
     next.showTaskbarSeek10 = (getStr(L"taskbarSeek10Mode") != L"popup_only");
-    Wh_Log(L"Better Media Player: Settings showAlbumArt=%d fetchArtworkOnline=%d enableNeteaseLyrics=%d",
-           next.showAlbumArt ? 1 : 0, next.fetchArtworkOnline ? 1 : 0,
-           next.enableNeteaseLyrics ? 1 : 0);
+    Wh_Log(L"Better Media Player: Settings enableLyrics=%d lyricsOnline=%d netease=%d showArt=%d artOnline=%d",
+           next.enableLyrics ? 1 : 0, next.lyricsOnlineLookup ? 1 : 0,
+           next.enableNeteaseLyrics ? 1 : 0, next.showAlbumArt ? 1 : 0,
+           next.fetchArtworkOnline ? 1 : 0);
 
     auto bg = getStr(L"backgroundStyle");
     if (bg == L"pill") next.backgroundStyle = BgStyle::Pill;

@@ -266,48 +266,89 @@ bool IsWindowBorderlessFullscreen(HWND root) {
            rc.right >= mi.rcMonitor.right && rc.bottom >= mi.rcMonitor.bottom;
 }
 
-bool InspectWindowBypass(
+// True if `proc` runs elevated, or is protected from us (which is treated the
+// same: our injected input cannot reach it).
+bool IsProcessHandleElevated(HANDLE proc) {
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(proc, TOKEN_QUERY, &token)) {
+        return GetLastError() == ERROR_ACCESS_DENIED;
+    }
+    TOKEN_ELEVATION elev{};
+    DWORD bytes = 0;
+    const bool elevated =
+        GetTokenInformation(token, TokenElevation, &elev, sizeof(elev),
+                            &bytes) &&
+        elev.TokenIsElevated != 0;
+    CloseHandle(token);
+    return elevated;
+}
+
+bool IsWindowProcessElevated(HWND hwnd) {
+    DWORD pid = 0;
+    if (!hwnd || !GetWindowThreadProcessId(hwnd, &pid) || pid == 0) {
+        return false;
+    }
+    HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!proc) {
+        return GetLastError() == ERROR_ACCESS_DENIED;
+    }
+    const bool elevated = IsProcessHandleElevated(proc);
+    CloseHandle(proc);
+    return elevated;
+}
+
+// The shell's view of "a fullscreen app / presentation is running". This call
+// talks to the shell and can block while explorer is busy or restarting, so it
+// must never run inside the low-level mouse hook: a blocked hook callback
+// stalls all mouse input system-wide, and Windows then silently removes the
+// hook. It runs on the inspector thread instead.
+bool ShellReportsFullscreenOrPresentation() {
+    QUERY_USER_NOTIFICATION_STATE state{};
+    return SUCCEEDED(SHQueryUserNotificationState(&state)) &&
+           (state == QUNS_BUSY || state == QUNS_RUNNING_D3D_FULL_SCREEN ||
+            state == QUNS_PRESENTATION_MODE);
+}
+
+enum class BypassVerdict {
+    Smooth,
+    Bypass,
+    // Nothing local says "bypass", but the window is the foreground window and
+    // the shell may still consider it a fullscreen app.
+    NeedsShellState,
+};
+
+// Fast inspection using only non-blocking kernel queries; safe to call from
+// the low-level hook callback.
+BypassVerdict InspectWindowBypass(
     HWND root,
     bool selfElevated,
     bool checkFullscreenAndGames,
     const std::vector<std::wstring>& excludedApps) {
     if (!root) {
-        return false;
+        return BypassVerdict::Smooth;
     }
 
     WCHAR cls[128]{};
     GetClassNameW(root, cls, ARRAYSIZE(cls));
     if (checkFullscreenAndGames && IsKnownGameWindowClass(cls)) {
-        return true;
+        return BypassVerdict::Bypass;
     }
 
     DWORD pid = 0;
     GetWindowThreadProcessId(root, &pid);
     if (pid == 0) {
-        return false;
+        return BypassVerdict::Smooth;
     }
 
     HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (!proc) {
-        return !selfElevated && GetLastError() == ERROR_ACCESS_DENIED;
+        return (!selfElevated && GetLastError() == ERROR_ACCESS_DENIED)
+                   ? BypassVerdict::Bypass
+                   : BypassVerdict::Smooth;
     }
 
-    bool bypass = false;
-    if (!selfElevated) {
-        HANDLE token = nullptr;
-        if (OpenProcessToken(proc, TOKEN_QUERY, &token)) {
-            TOKEN_ELEVATION elev{};
-            DWORD bytes = 0;
-            if (GetTokenInformation(token, TokenElevation, &elev, sizeof(elev),
-                                    &bytes) &&
-                elev.TokenIsElevated != 0) {
-                bypass = true;
-            }
-            CloseHandle(token);
-        } else if (GetLastError() == ERROR_ACCESS_DENIED) {
-            bypass = true;
-        }
-    }
+    bool bypass = !selfElevated && IsProcessHandleElevated(proc);
+    bool needsShellState = false;
 
     if (!bypass && (checkFullscreenAndGames || !excludedApps.empty())) {
         WCHAR exePath[MAX_PATH];
@@ -329,20 +370,101 @@ bool InspectWindowBypass(
                 if (IsWindowBorderlessFullscreen(root)) {
                     bypass = true;
                 } else if (root == GetForegroundWindow()) {
-                    QUERY_USER_NOTIFICATION_STATE state{};
-                    if (SUCCEEDED(SHQueryUserNotificationState(&state)) &&
-                        (state == QUNS_BUSY ||
-                         state == QUNS_RUNNING_D3D_FULL_SCREEN ||
-                         state == QUNS_PRESENTATION_MODE)) {
-                        bypass = true;
-                    }
+                    needsShellState = true;
                 }
             }
         }
     }
 
     CloseHandle(proc);
-    return bypass;
+    if (bypass) {
+        return BypassVerdict::Bypass;
+    }
+    return needsShellState ? BypassVerdict::NeedsShellState
+                           : BypassVerdict::Smooth;
+}
+
+// Bypass decisions per hovered root window. Shared by the hook thread (fast
+// verdicts) and the inspector thread (shell verdicts). The hook thread only
+// ever *tries* the lock, so it can never be made to wait.
+struct BypassCache {
+    struct Entry {
+        HWND root = nullptr;
+        uint64_t gen = 0;
+        ULONGLONG checkedAtMs = 0;
+        bool bypass = false;
+    };
+
+    SRWLOCK lock = SRWLOCK_INIT;
+    Entry entries[8];
+    unsigned nextSlot = 0;
+
+    bool TryLookup(HWND root, uint64_t gen, Entry* out) {
+        if (!TryAcquireSRWLockShared(&lock)) {
+            return false;
+        }
+        bool found = false;
+        for (const Entry& e : entries) {
+            if (e.root == root && e.gen == gen) {
+                *out = e;
+                found = true;
+                break;
+            }
+        }
+        ReleaseSRWLockShared(&lock);
+        return found;
+    }
+
+    void StoreLocked(HWND root, uint64_t gen, bool bypass, ULONGLONG nowMs) {
+        Entry* slot = nullptr;
+        for (Entry& e : entries) {
+            if (e.root == root) {
+                slot = &e;
+                break;
+            }
+        }
+        if (!slot) {
+            slot = &entries[nextSlot];
+            nextSlot = (nextSlot + 1) % ARRAYSIZE(entries);
+        }
+        *slot = Entry{root, gen, nowMs, bypass};
+    }
+
+    void TryStore(HWND root, uint64_t gen, bool bypass, ULONGLONG nowMs) {
+        if (!TryAcquireSRWLockExclusive(&lock)) {
+            return;
+        }
+        StoreLocked(root, gen, bypass, nowMs);
+        ReleaseSRWLockExclusive(&lock);
+    }
+
+    void Store(HWND root, uint64_t gen, bool bypass, ULONGLONG nowMs) {
+        AcquireSRWLockExclusive(&lock);
+        StoreLocked(root, gen, bypass, nowMs);
+        ReleaseSRWLockExclusive(&lock);
+    }
+};
+
+BypassCache g_bypassCache;
+
+// One shell inspection request at a time, hook thread -> inspector thread.
+std::atomic<bool> g_shellInspectPending{false};
+std::atomic<HWND> g_shellInspectRoot{nullptr};
+std::atomic<uint64_t> g_shellInspectGen{0};
+std::atomic<DWORD> g_inspectThreadId{0};
+
+constexpr UINT WM_APP_INSPECT_SHELL = WM_APP + 3;
+
+void RequestShellInspection(HWND root, uint64_t gen) {
+    const DWORD tid = g_inspectThreadId.load(std::memory_order_acquire);
+    if (!tid || g_shellInspectPending.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    g_shellInspectRoot.store(root, std::memory_order_release);
+    g_shellInspectGen.store(gen, std::memory_order_release);
+    if (!PostThreadMessageW(tid, WM_APP_INSPECT_SHELL, 0, 0)) {
+        g_shellInspectPending.store(false, std::memory_order_release);
+    }
 }
 
 LONGLONG QueryMonitorFrameInterval100nsAtPoint(POINT pt) {
@@ -443,28 +565,40 @@ class SmoothScrollController {
         if (!root) {
             root = target;
         }
+        if (!root) {
+            return false;
+        }
 
         const uint64_t gen =
             settingsGeneration_.load(std::memory_order_acquire);
         const ULONGLONG now = GetTickCount64();
-        if (gen == cachedGen_ && root == cachedHwnd_ &&
-            now - cachedAtMs_ < 500) {
-            return cachedBypass_;
+        BypassCache::Entry cached;
+        const bool haveCached = g_bypassCache.TryLookup(root, gen, &cached);
+        if (haveCached && now - cached.checkedAtMs < 500) {
+            return cached.bypass;
         }
 
         std::vector<std::wstring> excludedCopy;
-        if (hasExcludedApps_.load(std::memory_order_relaxed)) {
-            AcquireSRWLockShared(&settingsLock_);
+        if (hasExcludedApps_.load(std::memory_order_relaxed) &&
+            TryAcquireSRWLockShared(&settingsLock_)) {
             excludedCopy = settings_.excludedApps;
             ReleaseSRWLockShared(&settingsLock_);
         }
-        const bool bypass = InspectWindowBypass(
+        const BypassVerdict verdict = InspectWindowBypass(
             root, selfElevated_, snap.disableInFullscreen, excludedCopy);
 
-        cachedGen_ = gen;
-        cachedHwnd_ = root;
-        cachedAtMs_ = now;
-        cachedBypass_ = bypass;
+        if (verdict != BypassVerdict::NeedsShellState) {
+            const bool bypass = (verdict == BypassVerdict::Bypass);
+            g_bypassCache.TryStore(root, gen, bypass, now);
+            return bypass;
+        }
+
+        // Only the shell can tell. Keep the previous answer for this window
+        // (smooth if there is none) and let the inspector thread settle it;
+        // its verdict replaces this entry as soon as it is known.
+        const bool bypass = haveCached ? cached.bypass : false;
+        g_bypassCache.TryStore(root, gen, bypass, now);
+        RequestShellInspection(root, gen);
         return bypass;
     }
 
@@ -627,12 +761,6 @@ class SmoothScrollController {
     ScrollAxisState vertical_;
     ScrollAxisState horizontal_;
 
-    // Hook-thread-only bypass cache
-    uint64_t cachedGen_ = UINT64_MAX;
-    HWND cachedHwnd_ = nullptr;
-    ULONGLONG cachedAtMs_ = 0;
-    bool cachedBypass_ = false;
-
     double DecayRatePerSecond() const {
         const double t =
             std::clamp((settings_.smoothness - 10) / 90.0, 0.0, 1.0);
@@ -729,11 +857,31 @@ DWORD g_hookThreadId = 0;
 HHOOK g_mouseHook = nullptr;
 bool g_hookInitOk = false;
 
+HANDLE g_inspectThread = nullptr;
+HANDLE g_inspectReadyEvent = nullptr;
+
 SmoothScrollController* g_controller = nullptr;
 SRWLOCK g_pendingSettingsLock = SRWLOCK_INIT;
 std::unique_ptr<ModSettings> g_pendingSettings;
 
+bool g_selfElevated = false;
+
+// Tick of the last low-level hook call (any mouse event). The watchdog uses it
+// to notice that Windows has silently removed the hook.
+std::atomic<ULONGLONG> g_lastHookCallMs{0};
+
+// Wheel ticks handed to the physics thread and not processed yet. If that
+// thread ever stalls, the hook stops swallowing wheel events (so scrolling
+// falls back to the native behavior) instead of making the wheel go dead.
+std::atomic<int> g_pendingWheelTicks{0};
+constexpr int kMaxPendingWheelTicks = 64;
+
 LRESULT CALLBACK LowLevelMouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
+    // This callback sits in the system's input path: everything in it must be
+    // quick and must never wait on another thread or process.
+    if (nCode == HC_ACTION) {
+        g_lastHookCallMs.store(GetTickCount64(), std::memory_order_relaxed);
+    }
     if (nCode == HC_ACTION &&
         (wParam == WM_MOUSEWHEEL || wParam == WM_MOUSEHWHEEL) &&
         g_controller && g_physicsHwnd) {
@@ -747,6 +895,11 @@ LRESULT CALLBACK LowLevelMouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
         const SHORT rawDelta = static_cast<SHORT>(HIWORD(hs->mouseData));
         // Pass through zero deltas and Precision Touchpad / sub-detent streams
         if (rawDelta == 0 || (rawDelta % WHEEL_DELTA) != 0) {
+            return CallNextHookEx(g_mouseHook, nCode, wParam, lParam);
+        }
+
+        if (g_pendingWheelTicks.load(std::memory_order_relaxed) >=
+            kMaxPendingWheelTicks) {
             return CallNextHookEx(g_mouseHook, nCode, wParam, lParam);
         }
 
@@ -767,10 +920,12 @@ LRESULT CALLBACK LowLevelMouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
         const WPARAM packedAxis = horizontal ? 1 : 0;
         const LPARAM packedDelta =
             static_cast<LPARAM>(static_cast<USHORT>(effectiveDelta));
+        g_pendingWheelTicks.fetch_add(1, std::memory_order_relaxed);
         if (PostMessageW(g_physicsHwnd, WM_APP_WHEEL_TICK, packedAxis,
                          packedDelta)) {
             return 1;
         }
+        g_pendingWheelTicks.fetch_sub(1, std::memory_order_relaxed);
     }
     return CallNextHookEx(g_mouseHook, nCode, wParam, lParam);
 }
@@ -781,6 +936,7 @@ LRESULT CALLBACK PhysicsWindowProc(HWND hwnd,
                                    LPARAM lParam) {
     switch (msg) {
         case WM_APP_WHEEL_TICK:
+            g_pendingWheelTicks.fetch_sub(1, std::memory_order_relaxed);
             if (g_controller) {
                 POINT pt{};
                 GetCursorPos(&pt);
@@ -813,6 +969,69 @@ LRESULT CALLBACK PhysicsWindowProc(HWND hwnd,
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
+// Windows silently removes a low-level hook whose callback did not return in
+// time (LowLevelHooksTimeout) - for example after the system stalled for a
+// moment - and gives the application no notification. Without this watchdog
+// smooth scrolling then stayed off until Windhawk was restarted.
+//
+// Runs on the hook thread every couple of seconds. The hook sees every mouse
+// move, so "the cursor moved but the hook was not called" for two consecutive
+// periods means the hook is gone, and it is installed again.
+void HookWatchdogTick() {
+    static POINT s_lastPos{};
+    static ULONGLONG s_lastTickMs = 0;
+    static ULONGLONG s_lastReinstallMs = 0;
+    static int s_silentPeriods = 0;
+
+    POINT pos{};
+    if (!GetCursorPos(&pos)) {
+        return;  // Not on the input desktop (lock screen, UAC prompt).
+    }
+
+    const ULONGLONG now = GetTickCount64();
+    const ULONGLONG prevTickMs = s_lastTickMs;
+    const bool moved =
+        prevTickMs != 0 && (pos.x != s_lastPos.x || pos.y != s_lastPos.y);
+    const bool hookCalled =
+        g_lastHookCallMs.load(std::memory_order_relaxed) >= prevTickMs;
+    s_lastPos = pos;
+    s_lastTickMs = now;
+
+    if (!moved || hookCalled) {
+        s_silentPeriods = 0;
+        return;
+    }
+    if (++s_silentPeriods < 2) {
+        return;
+    }
+    s_silentPeriods = 0;
+
+    if (now - s_lastReinstallMs < 10000) {
+        return;
+    }
+    // Input aimed at an elevated window (e.g. Task Manager) is legitimately
+    // hidden from a non-elevated hook; that is not a lost hook.
+    if (!g_selfElevated &&
+        (IsWindowProcessElevated(GetForegroundWindow()) ||
+         IsWindowProcessElevated(WindowFromPoint(pos)))) {
+        return;
+    }
+    s_lastReinstallMs = now;
+
+    HHOOK fresh = SetWindowsHookExW(WH_MOUSE_LL, LowLevelMouseProc,
+                                    GetModuleHandleW(nullptr), 0);
+    if (!fresh) {
+        Wh_Log(L"Hook watchdog: re-install failed: %lu", GetLastError());
+        return;
+    }
+    HHOOK stale = g_mouseHook;
+    g_mouseHook = fresh;
+    if (stale) {
+        UnhookWindowsHookEx(stale);  // Fails if Windows already removed it.
+    }
+    Wh_Log(L"Hook watchdog: mouse hook was not being called, re-installed");
+}
+
 DWORD WINAPI HookThreadProc(LPVOID) {
     SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
@@ -828,20 +1047,61 @@ DWORD WINAPI HookThreadProc(LPVOID) {
         return 1;
     }
 
+    // Every mouse event in the system waits for this thread. Its callback is
+    // tiny, so let it preempt ordinary work: at normal priority a busy CPU
+    // makes the whole pointer lag and can get the hook removed for timing out.
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+
+    const UINT_PTR watchdogTimer = SetTimer(nullptr, 0, 2000, nullptr);
+
     g_hookInitOk = true;
     SetEvent(g_hookReadyEvent);
 
     // Dedicated hook pump: never calls SendInput or blocks on timers
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (!msg.hwnd && msg.message == WM_TIMER && watchdogTimer &&
+            msg.wParam == watchdogTimer) {
+            HookWatchdogTick();
+            continue;
+        }
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
 
+    if (watchdogTimer) {
+        KillTimer(nullptr, watchdogTimer);
+    }
     if (g_mouseHook) {
         UnhookWindowsHookEx(g_mouseHook);
         g_mouseHook = nullptr;
     }
+    return 0;
+}
+
+// Runs the checks that may block on the shell, away from the input path.
+DWORD WINAPI InspectThreadProc(LPVOID) {
+    MSG msg{};
+    PeekMessageW(&msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
+    g_inspectThreadId.store(GetCurrentThreadId(), std::memory_order_release);
+    SetEvent(g_inspectReadyEvent);
+
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (!msg.hwnd && msg.message == WM_APP_INSPECT_SHELL) {
+            const HWND root =
+                g_shellInspectRoot.load(std::memory_order_acquire);
+            const uint64_t gen =
+                g_shellInspectGen.load(std::memory_order_acquire);
+            const bool bypass = ShellReportsFullscreenOrPresentation() &&
+                                root == GetForegroundWindow();
+            g_bypassCache.Store(root, gen, bypass, GetTickCount64());
+            g_shellInspectPending.store(false, std::memory_order_release);
+            continue;
+        }
+        DispatchMessageW(&msg);
+    }
+
+    g_inspectThreadId.store(0, std::memory_order_release);
     return 0;
 }
 
@@ -872,11 +1132,15 @@ DWORD WINAPI PhysicsThreadProc(LPVOID param) {
         return 1;
     }
 
+    // Emits the animation frames; keep it ahead of ordinary background work
+    // so scrolling stays smooth while the CPU is busy.
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+
     SmoothScrollController controller;
     controller.SetSettings(*initialSettings);
     initialSettings.reset();
 
-    if (!controller.Init(IsCurrentProcessElevated())) {
+    if (!controller.Init(g_selfElevated)) {
         DestroyWindow(hwnd);
         UnregisterClassW(kWindowClassName, inst);
         SetEvent(g_physicsReadyEvent);
@@ -937,6 +1201,21 @@ BOOL WhTool_ModInit() {
             g_hookReadyEvent = nullptr;
         }
         return FALSE;
+    }
+
+    g_selfElevated = IsCurrentProcessElevated();
+
+    // Optional helper: without it the mod still works, it just cannot ask the
+    // shell about fullscreen apps that are not detectable locally.
+    g_inspectReadyEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (g_inspectReadyEvent) {
+        g_inspectThread =
+            CreateThread(nullptr, 0, InspectThreadProc, nullptr, 0, nullptr);
+        if (g_inspectThread) {
+            WaitForSingleObject(g_inspectReadyEvent, INFINITE);
+        }
+        CloseHandle(g_inspectReadyEvent);
+        g_inspectReadyEvent = nullptr;
     }
 
     auto* initialSettings = new ModSettings(LoadModSettings());
@@ -1018,6 +1297,16 @@ void WhTool_ModUninit() {
         CloseHandle(g_hookThread);
         g_hookThread = nullptr;
         g_hookThreadId = 0;
+    }
+    if (g_inspectThread) {
+        // Only touches globals, so it is fine if it is still stuck in a shell
+        // call when the process exits.
+        if (DWORD tid = g_inspectThreadId.load(std::memory_order_acquire)) {
+            PostThreadMessageW(tid, WM_QUIT, 0, 0);
+        }
+        WaitForSingleObject(g_inspectThread, 1000);
+        CloseHandle(g_inspectThread);
+        g_inspectThread = nullptr;
     }
     if (g_physicsHwnd) {
         PostMessageW(g_physicsHwnd, WM_CLOSE, 0, 0);

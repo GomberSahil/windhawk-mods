@@ -26906,12 +26906,16 @@ bool DrawTextRaster(ViewState& state, const std::wstring& text, IDWriteTextLayou
             --it;
             if (!*it) continue;
             auto victim = cache.layouts.find(**it);
-            if (victim != cache.layouts.end() && victim->second.rasterBytes) {
-                cache.rasterBytes -= victim->second.rasterBytes;
-                it = cache.recent.erase(it);
-                RetireTextLayout(state, std::move(victim->second));
-                cache.layouts.erase(victim);
-            }
+            // `shaped` refers into this map and is used again below, so the
+            // entry being drawn must survive; masks already drawn in this
+            // frame stay too (same rule as the full-atlas path below).
+            if (victim == cache.layouts.end() || &victim->second == &shaped || !victim->second.rasterBytes ||
+                std::any_of(victim->second.rasters.begin(),victim->second.rasters.end(),
+                    [&](const auto& old) { return old.painted == state.graphicsPaintSerial; })) continue;
+            cache.rasterBytes -= victim->second.rasterBytes;
+            it = cache.recent.erase(it);
+            RetireTextLayout(state, std::move(victim->second));
+            cache.layouts.erase(victim);
         }
     }
     if (GlyphCacheBytes(state) + bytes > budget) {

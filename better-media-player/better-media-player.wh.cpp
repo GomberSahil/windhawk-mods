@@ -109,10 +109,18 @@ A lightweight, event-driven Windows 11 taskbar media player and synced lyrics ba
   $description: Looks up synced LRC lyrics on lrclib.net for the current track.
 - neteaseLyricsMode: auto
   $name: Fallback lyrics lookup (NetEase Cloud Music)
-  $description: Also queries NetEase Cloud Music when LRCLIB has no match or to provide extra lyric alternatives.
+  $description: Queries NetEase Cloud Music when LRCLIB has no synced match in the preferred script.
   $options:
   - auto: Enabled (recommended)
   - off: Disabled
+- lyricsScript: romanized
+  $name: Preferred lyrics script
+  $description: >-
+    For songs in Hindi, Punjabi and other languages with their own script.
+    The other script is used when the preferred one is not available.
+  $options:
+  - romanized: English letters (Hinglish / romanized)
+  - original: Original script
 - musixmatchToken: ""
   $name: Musixmatch user token (optional)
   $description: >-
@@ -120,7 +128,7 @@ A lightweight, event-driven Windows 11 taskbar media player and synced lyrics ba
     as an additional source (Musixmatch blocks anonymous tokens without one).
 - lyricsDragSeek: true
   $name: Drag lyrics bar left/right to seek lines
-  $description: Drag right to go to previous lyric line, drag left to go to next line.
+  $description: Drag right to go to previous lyric line, drag left to go to next line. The song seeks when you release the button.
 - lyricsDragThresholdPx: 32
   $name: Drag distance per lyric line (px)
 - lyricsWheelSeek: true
@@ -289,6 +297,7 @@ struct Settings {
     bool enableLyrics = true;
     bool lyricsOnlineLookup = true;
     bool enableNeteaseLyrics = true;
+    bool preferRomanizedLyrics = true;
     std::wstring musixmatchToken;
     bool lyricsDragSeek = true;
     int lyricsDragThresholdPx = 32;
@@ -672,7 +681,18 @@ private:
         return false;
     }
 
+    // Bounded: the bridge port accepts data from any local page, and unlimited
+    // nesting would overflow the stack of the taskbar's process.
+    int depth_ = 0;
     std::optional<JsonValue> ParseValue() {
+        if (depth_ >= 64) return std::nullopt;
+        depth_++;
+        auto value = ParseValueInner();
+        depth_--;
+        return value;
+    }
+
+    std::optional<JsonValue> ParseValueInner() {
         SkipWs();
         if (pos_ >= s_.size()) return std::nullopt;
         char c = s_[pos_];
@@ -859,6 +879,7 @@ struct LyricsCandidate {
     double durationSec = 0.0;
     bool synced = false;
     bool artistMatched = false;
+    int titleScore = 0;  // TitleMatchScore()
     std::wstring source;
     std::vector<LyricLine> lines;
 };
@@ -1448,6 +1469,12 @@ HttpResponse HttpGet(std::wstring_view host,
     }
 
     WinHttpSetTimeouts(hRequest, timeoutMs, timeoutMs, timeoutMs, timeoutMs);
+    if (useHttps) {
+        // Lyrics search results are 10-20 times smaller compressed.
+        DWORD decompression = WINHTTP_DECOMPRESSION_FLAG_ALL;
+        WinHttpSetOption(hRequest, WINHTTP_OPTION_DECOMPRESSION, &decompression,
+                         sizeof(decompression));
+    }
 
     std::wstring hdrCopy(extraHeaders);
     LPCWSTR hdrs = hdrCopy.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS
@@ -1753,40 +1780,218 @@ std::vector<std::wstring> TokenizeForMatch(std::wstring_view s) {
     return tokens;
 }
 
+// Spelling-tolerant form of a word: romanized Hindi / Punjabi titles are
+// written in many ways (Kahaan / Kahan, Pyaar / Pyar, Rabb / Rab).
+std::wstring MatchKey(std::wstring const& word) {
+    auto isConsonant = [](wchar_t c) {
+        return c >= L'a' && c <= L'z' && !wcschr(L"aeiou", c);
+    };
+    std::wstring out;
+    for (size_t i = 0; i < word.size(); i++) {
+        wchar_t c = word[i];
+        if (i + 1 < word.size() && word[i + 1] == c && (c == L'e' || c == L'o')) {
+            c = (c == L'e') ? L'i' : L'u';
+            i++;
+        } else if (c == L'w') {
+            c = L'v';
+        } else if (c == L'z') {
+            c = L'j';
+        } else if (c == L'q') {
+            c = L'k';
+        } else if (c == L'h' && i > 0 && isConsonant(word[i - 1])) {
+            continue;
+        }
+        if (!out.empty() && out.back() == c && !std::iswdigit(c)) continue;
+        out.push_back(c);
+    }
+    return out;
+}
+
+std::vector<std::wstring> MatchKeys(std::wstring_view text) {
+    static constexpr const wchar_t* kNoise[] = {
+        L"official", L"video", L"audio", L"lyric", L"lyrics", L"lyrical",
+        L"full", L"song", L"songs", L"music", L"hd", L"4k", L"visualizer",
+        L"visualiser", L"topic", L"from", L"prod", L"by", L"remastered",
+        L"explicit", L"latest", L"new", L"punjabi", L"hindi", L"vevo"};
+    std::vector<std::wstring> all, kept;
+    for (auto const& w : TokenizeForMatch(text)) {
+        std::wstring key = MatchKey(w);
+        if (key.empty()) continue;
+        all.push_back(key);
+        bool noise = false;
+        for (auto* n : kNoise) noise = noise || w == n;
+        if (!noise) kept.push_back(std::move(key));
+    }
+    return kept.empty() ? all : kept;
+}
+
+bool HasKey(std::vector<std::wstring> const& keys, std::wstring const& key) {
+    return std::find(keys.begin(), keys.end(), key) != keys.end();
+}
+
+// The song name itself: up to the first "(...)", "[...]" or "|" addition.
+std::wstring CoreTitle(std::wstring_view title) {
+    std::wstring out;
+    int depth = 0;
+    for (wchar_t c : title) {
+        if ((c == L'(' || c == L'[') && depth == 0 && !TrimWide(out).empty()) {
+            break;
+        } else if (c == L'(' || c == L'[') {
+            depth++;
+        } else if (c == L')' || c == L']') {
+            if (depth > 0) depth--;
+        } else if (c == L'|' && depth == 0 && !TrimWide(out).empty()) {
+            break;
+        } else if (depth == 0) {
+            out.push_back(c);
+        }
+    }
+    out = TrimWide(out);
+    return out.empty() ? TrimWide(title) : out;
+}
+
+// True when the two artist fields share a complete name. A shared surname
+// (Arijit Singh / Honey Singh) is not a match. `queryTitle` counts too: video
+// titles name the artist while the artist field holds the channel.
 bool ArtistMatchesQuery(std::wstring_view queryArtist,
-                        std::wstring_view candArtist) {
-    auto qt = TokenizeForMatch(queryArtist);
-    auto ct = TokenizeForMatch(candArtist);
-    if (qt.empty()) return true;
-    if (ct.empty()) return false;
-    for (auto const& a : qt) {
-        for (auto const& b : ct) {
-            if (a == b) return true;
-            if (a.size() >= 4 && b.size() >= 4 &&
-                (a.find(b) != std::wstring::npos ||
-                 b.find(a) != std::wstring::npos)) {
+                        std::wstring_view candArtist,
+                        std::wstring_view queryTitle = L"") {
+    auto names = [](std::wstring_view artists) {
+        std::wstring text = ToLowerWide(artists);
+        for (auto* sep : {L" feat. ", L" feat ", L" ft. ", L" ft ", L" x ",
+                          L" and ", L" with ", L"&", L"/", L";", L"•", L"、"}) {
+            for (size_t p; (p = text.find(sep)) != std::wstring::npos;) {
+                text.replace(p, wcslen(sep), L",");
+            }
+        }
+        std::vector<std::vector<std::wstring>> out;
+        std::wstringstream ss(text);
+        std::wstring name;
+        while (std::getline(ss, name, L',')) {
+            auto keys = MatchKeys(name);
+            if (!keys.empty()) out.push_back(std::move(keys));
+        }
+        return out;
+    };
+    auto joined = [](std::vector<std::wstring> const& keys) {
+        std::wstring out;
+        for (auto const& k : keys) out += k;
+        return out;
+    };
+    auto shares = [&](std::vector<std::vector<std::wstring>> const& list,
+                      std::vector<std::wstring> const& other) {
+        for (auto const& name : list) {
+            bool allFound = true;
+            for (auto const& k : name) allFound = allFound && HasKey(other, k);
+            if (allFound && joined(name).size() >= 2) return true;
+            if (joined(name).size() >= 6 && joined(name) == joined(other)) {
                 return true;
             }
         }
+        return false;
+    };
+    if (TrimWide(queryArtist).empty() && queryTitle.empty()) return true;
+    auto queryKeys = MatchKeys(queryArtist);
+    if (shares(names(queryArtist), MatchKeys(candArtist))) return true;
+    for (auto& k : MatchKeys(queryTitle)) queryKeys.push_back(std::move(k));
+    return shares(names(candArtist), queryKeys);
+}
+
+// 3: same title. 2: the query contains the whole candidate title plus words of
+// its own. 1: the candidate has words the query lacks, or one word of a long
+// title differs. 0: another song.
+int TitleMatchScore(std::wstring_view queryTitle,
+                    std::wstring_view candTitle,
+                    std::wstring_view queryArtist = L"",
+                    std::wstring_view candArtist = L"") {
+    auto artistKeys = MatchKeys(queryArtist);
+    for (auto& k : MatchKeys(candArtist)) artistKeys.push_back(std::move(k));
+    auto withoutArtists = [&](std::vector<std::wstring> keys) {
+        std::vector<std::wstring> kept;
+        for (auto const& k : keys) {
+            if (!HasKey(artistKeys, k)) kept.push_back(k);
+        }
+        return kept.empty() ? keys : kept;
+    };
+    auto q = withoutArtists(MatchKeys(CoreTitle(queryTitle)));
+    auto c = withoutArtists(MatchKeys(CoreTitle(candTitle)));
+    if (q.empty() || c.empty()) return 0;
+    auto qAll = MatchKeys(queryTitle);
+    auto cAll = MatchKeys(candTitle);
+    // Another version (remix, slowed...) has its own timing: weak match only.
+    for (auto* v : {L"remix", L"slowed", L"reverb", L"lofi", L"live", L"cover",
+                    L"acoustic", L"unplugged", L"mashup", L"sped", L"karaoke",
+                    L"instrumental"}) {
+        std::wstring key = MatchKey(v);
+        if (HasKey(cAll, key) && !HasKey(qAll, key)) return 1;
     }
-    return false;
+    int missingInCand = 0, missingInQuery = 0;
+    for (auto const& k : q) missingInCand += !HasKey(cAll, k);
+    for (auto const& k : c) missingInQuery += !HasKey(qAll, k);
+    if (!missingInCand && !missingInQuery) return 3;
+    if (!missingInQuery) return 2;
+    if (!missingInCand) return 1;
+    return (missingInCand == 1 && missingInQuery == 1 && q.size() >= 4 &&
+            c.size() >= 4)
+               ? 1
+               : 0;
 }
 
 bool TitleMatchesQuery(std::wstring_view queryTitle,
                        std::wstring_view candTitle) {
-    auto qt = TokenizeForMatch(queryTitle);
-    auto ct = TokenizeForMatch(candTitle);
-    if (qt.empty() || ct.empty()) return false;
-    int hits = 0;
-    for (auto const& a : qt) {
-        for (auto const& b : ct) {
-            if (a == b) {
-                hits++;
-                break;
+    return TitleMatchScore(queryTitle, candTitle) > 0;
+}
+
+struct LyricQuery {
+    std::wstring title;   // As reported by the player.
+    std::wstring artist;  // Cleaned; may be a channel name, or empty.
+    double durationSec = 0.0;
+};
+
+// Share of letters that are not Latin (Devanagari, Gurmukhi, Urdu, Hangul...).
+double NonLatinShare(std::vector<LyricLine> const& lines) {
+    size_t latin = 0, other = 0;
+    for (auto const& line : lines) {
+        for (wchar_t c : line.text) {
+            if ((c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') ||
+                (c >= 0xC0 && c <= 0x24F) || (c >= 0x1E00 && c <= 0x1EFF)) {
+                latin++;
+            } else if (c >= 0x370 && !(c >= 0x2000 && c <= 0x303F) &&
+                       c < 0xD800) {
+                other++;
             }
         }
     }
-    return hits > 0;
+    return latin + other ? (double)other / (double)(latin + other) : 0.0;
+}
+
+bool IsNativeScript(std::vector<LyricLine> const& lines) {
+    return NonLatinShare(lines) > 0.25;
+}
+
+// Romanized lyrics stay well below 15% common English words, English text and
+// translations are above 25%.
+bool LooksEnglish(std::vector<LyricLine> const& lines) {
+    static const std::set<std::wstring> kWords = {
+        L"the", L"and", L"you", L"your", L"i",    L"a",    L"of",   L"in",
+        L"my",  L"it",  L"that", L"on",  L"for",  L"with", L"are",  L"this",
+        L"we",  L"but", L"not",  L"all", L"what", L"have", L"will", L"was",
+        L"just", L"can", L"if",  L"am",  L"from", L"don",  L"t",    L"when",
+        L"they", L"know", L"never", L"way", L"out", L"so", L"like", L"be"};
+    size_t words = 0, english = 0;
+    for (auto const& line : lines) {
+        std::wstring word;
+        for (wchar_t c : ToLowerWide(line.text) + L" ") {
+            if (c >= L'a' && c <= L'z') {
+                word.push_back(c);
+            } else if (!word.empty()) {
+                words++;
+                english += kWords.count(word);
+                word.clear();
+            }
+        }
+    }
+    return words >= 20 && (double)english / (double)words > 0.22;
 }
 
 std::optional<CachedLyrics> TryLoadSidecarLyrics(std::wstring const& mediaPath) {
@@ -1802,7 +2007,7 @@ std::optional<CachedLyrics> TryLoadSidecarLyrics(std::wstring const& mediaPath) 
                             std::istreambuf_iterator<char>());
             auto lines = ParseLrcLyrics(Utf8ToWide(raw));
             if (!lines.empty()) {
-                LyricsCandidate cand{p.stem().wstring(), L"", 0.0, true, true,
+                LyricsCandidate cand{p.stem().wstring(), L"", 0.0, true, true, 3,
                                      L"Local .lrc", lines};
                 return CachedLyrics{true, true, L"Local .lrc", std::move(lines),
                                     0, {std::move(cand)}};
@@ -1816,7 +2021,7 @@ std::optional<CachedLyrics> TryLoadSidecarLyrics(std::wstring const& mediaPath) 
                             std::istreambuf_iterator<char>());
             auto lines = ParseSrtLyrics(Utf8ToWide(raw));
             if (!lines.empty()) {
-                LyricsCandidate cand{p.stem().wstring(), L"", 0.0, true, true,
+                LyricsCandidate cand{p.stem().wstring(), L"", 0.0, true, true, 3,
                                      L"Local .srt", lines};
                 return CachedLyrics{true, true, L"Local .srt", std::move(lines),
                                     0, {std::move(cand)}};
@@ -1855,27 +2060,28 @@ void AppendLyricsCandidate(std::vector<LyricsCandidate>& pool,
                            std::wstring const& syncedText,
                            std::wstring const& plainText,
                            std::wstring const& sourceTag,
-                           std::wstring const& cleanTitle,
-                           std::wstring const& effectiveTitle,
-                           std::wstring const& effectiveArtist,
+                           LyricQuery const& query,
                            bool trustMatch = false) {
     if (syncedText.empty() && plainText.empty()) return;
-    if (!trustMatch && !TitleMatchesQuery(effectiveTitle, tr) &&
-        !TitleMatchesQuery(cleanTitle, tr)) {
-        return;
-    }
+    int titleScore =
+        trustMatch ? 3 : TitleMatchScore(query.title, tr, query.artist, ar);
+    if (titleScore == 0) return;
 
-    std::wstring dedup = ToLowerWide(tr) + L"|" + ToLowerWide(ar) + L"|" +
-                         ToLowerWide(sourceTag) + L"|" +
-                         std::to_wstring((int)std::llround(dur));
-    if (seenIds.count(dedup)) return;
+    // The text is part of the key: the romanized and the original-script
+    // version of a song often share title, artist and length.
+    std::wstring dedup =
+        ToLowerWide(tr) + L"|" + ToLowerWide(ar) + L"|" +
+        std::to_wstring((int)std::llround(dur)) + L"|" +
+        std::to_wstring(std::hash<std::wstring>{}(syncedText + plainText));
+    if (!seenIds.insert(std::move(dedup)).second) return;
 
     LyricsCandidate c;
     c.trackName = tr;
     c.artistName = ar;
     c.durationSec = dur;
-    c.artistMatched = trustMatch || effectiveArtist.empty() ||
-                      ArtistMatchesQuery(effectiveArtist, ar);
+    c.titleScore = titleScore;
+    c.artistMatched =
+        trustMatch || ArtistMatchesQuery(query.artist, ar, query.title);
 
     if (!syncedText.empty()) {
         c.lines = ParseLrcLyrics(syncedText);
@@ -1887,22 +2093,64 @@ void AppendLyricsCandidate(std::vector<LyricsCandidate>& pool,
         c.synced = false;
         c.source = sourceTag + L" (unsynced)";
     }
+    // NetEase starts with credits in Chinese ("lyrics by : ...").
+    std::erase_if(c.lines, [](LyricLine const& line) {
+        return line.text.size() > 1 && line.text[0] >= 0x4E00 &&
+               line.text[0] <= 0x9FFF &&
+               line.text.substr(0, 14).find_first_of(L":：") !=
+                   std::wstring::npos;
+    });
     if (c.lines.empty()) return;
-
-    seenIds.insert(std::move(dedup));
     pool.push_back(std::move(c));
+}
+
+// Whether a result is certain enough to be shown without the user picking it.
+bool IsConfidentMatch(LyricsCandidate const& c, double durationSec) {
+    bool known = durationSec > 15.0 && c.durationSec > 15.0;
+    double diff = known ? std::abs(c.durationSec - durationSec) : 0.0;
+    if (c.artistMatched) {
+        if (c.titleScore == 3) return diff <= 35.0;
+        return known && diff <= 4.0;
+    }
+    // Unknown artist (a channel name, or another script): only the same title
+    // of several words with the same length.
+    return c.titleScore == 3 && known && diff <= 2.0 &&
+           MatchKeys(CoreTitle(c.trackName)).size() >= 2;
+}
+
+bool HasConfidentSynced(std::vector<LyricsCandidate> const& pool,
+                        double durationSec,
+                        bool romanizedOnly = false) {
+    for (auto const& c : pool) {
+        if (c.synced && IsConfidentMatch(c, durationSec) &&
+            !(romanizedOnly && IsNativeScript(c.lines))) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool FetchLyricsFromLrclib(std::wstring const& cleanTitle,
                            std::wstring const& cleanArtist,
                            std::wstring const& splitArtist,
                            std::wstring const& splitTitle,
-                           std::wstring const& effectiveArtist,
                            std::wstring const& effectiveTitle,
-                           double durationSec,
+                           LyricQuery const& lyricQuery,
                            std::vector<LyricsCandidate>& pool,
                            std::set<std::wstring>& seenIds) {
+    const double durationSec = lyricQuery.durationSec;
     bool anyHttpOk = false;
+    auto request = [](std::string const& path) {
+        auto http = HttpGet(L"lrclib.net", INTERNET_DEFAULT_HTTPS_PORT,
+                            Utf8ToWide(path), true, 6000);
+        if (http.statusCode == 0 || http.statusCode == 429 ||
+            http.statusCode >= 500) {
+            Sleep(500);
+            http = HttpGet(L"lrclib.net", INTERNET_DEFAULT_HTTPS_PORT,
+                           Utf8ToWide(path), true, 6000);
+        }
+        return http;
+    };
     auto collectObject = [&](JsonValue const& obj) {
         std::wstring tr = Utf8ToWide(obj.GetString("trackName"));
         std::wstring ar = Utf8ToWide(obj.GetString("artistName"));
@@ -1910,8 +2158,7 @@ bool FetchLyricsFromLrclib(std::wstring const& cleanTitle,
         std::wstring synced = Utf8ToWide(obj.GetString("syncedLyrics"));
         std::wstring plain = Utf8ToWide(obj.GetString("plainLyrics"));
         AppendLyricsCandidate(pool, seenIds, tr, ar, dur, synced, plain,
-                              L"LRCLIB", cleanTitle, effectiveTitle,
-                              effectiveArtist);
+                              L"LRCLIB", lyricQuery);
     };
 
     auto tryGet = [&](std::wstring const& artist, std::wstring const& track) {
@@ -1923,8 +2170,7 @@ bool FetchLyricsFromLrclib(std::wstring const& cleanTitle,
         if (durationSec > 10.0) {
             path += "&duration=" + std::to_string((int)std::llround(durationSec));
         }
-        auto http = HttpGet(L"lrclib.net", INTERNET_DEFAULT_HTTPS_PORT,
-                            Utf8ToWide(path), true, 6000);
+        auto http = request(path);
         if (http.statusCode == 200 || http.statusCode == 404) anyHttpOk = true;
         if (http.statusCode == 200) {
             auto j = JsonParser(http.body).Parse();
@@ -1939,12 +2185,18 @@ bool FetchLyricsFromLrclib(std::wstring const& cleanTitle,
         }
     };
 
-    auto trySearch = [&](std::wstring const& query) {
+    // With an artist: searches the title and artist fields, else everywhere.
+    auto trySearch = [&](std::wstring const& query,
+                         std::wstring const& artist = L"") {
         std::wstring q = NormalizeSearchQuery(query);
-        if (q.empty()) return;
-        std::string path = "/api/search?q=" + UrlEncode(WideToUtf8(q));
-        auto http = HttpGet(L"lrclib.net", INTERNET_DEFAULT_HTTPS_PORT,
-                            Utf8ToWide(path), true, 6000);
+        if (q.empty() || g_unloading.load()) return;
+        std::string path = (artist.empty() ? "/api/search?q="
+                                           : "/api/search?track_name=") +
+                           UrlEncode(WideToUtf8(q));
+        if (!artist.empty()) {
+            path += "&artist_name=" + UrlEncode(WideToUtf8(artist));
+        }
+        auto http = request(path);
         if (http.statusCode == 200 || http.statusCode == 404) anyHttpOk = true;
         if (http.statusCode != 200) {
             Wh_Log(L"Better Media Player: LRCLIB /api/search('%s') status=%d bytes=%zu",
@@ -1957,30 +2209,26 @@ bool FetchLyricsFromLrclib(std::wstring const& cleanTitle,
                    q.c_str(), http.body.size());
             return;
         }
-        for (size_t i = 0; i < j->arrVal.size() && i < 15; i++) {
-            collectObject(j->arrVal[i]);
-        }
+        for (auto const& item : j->arrVal) collectObject(item);
     };
 
     if (!cleanArtist.empty()) {
+        std::wstring firstArtist =
+            TrimWide(cleanArtist.substr(0, cleanArtist.find_first_of(L",&")));
         tryGet(cleanArtist, cleanTitle);
-        size_t sep = cleanArtist.find_first_of(L",&");
-        if (sep != std::wstring::npos) {
-            tryGet(TrimWide(cleanArtist.substr(0, sep)), cleanTitle);
-        }
-        trySearch(cleanArtist + L" " + cleanTitle);
+        trySearch(cleanTitle, firstArtist);
+        trySearch(firstArtist + L" " + cleanTitle);
     }
     if (!splitArtist.empty() && !splitTitle.empty()) {
-        tryGet(splitArtist, splitTitle);
         trySearch(splitArtist + L" " + splitTitle);
     }
-    trySearch(effectiveTitle);
+    if (!HasConfidentSynced(pool, durationSec)) trySearch(effectiveTitle);
     return anyHttpOk;
 }
 
-bool FetchLyricsFromNetease(std::wstring const& cleanTitle,
-                            std::wstring const& effectiveArtist,
+bool FetchLyricsFromNetease(std::wstring const& effectiveArtist,
                             std::wstring const& effectiveTitle,
+                            LyricQuery const& lyricQuery,
                             std::vector<LyricsCandidate>& pool,
                             std::set<std::wstring>& seenIds) {
     std::wstring q = NormalizeSearchQuery(
@@ -2021,10 +2269,6 @@ bool FetchLyricsFromNetease(std::wstring const& cleanTitle,
         long long id = (long long)s.GetDouble("id", 0.0);
         std::wstring name = Utf8ToWide(s.GetString("name"));
         if (id <= 0 || name.empty()) continue;
-        if (!TitleMatchesQuery(effectiveTitle, name) &&
-            !TitleMatchesQuery(cleanTitle, name)) {
-            continue;
-        }
         std::wstring joinedArtists;
         if (auto const* arts = s.Get("artists");
             arts && arts->type == JsonValue::Array) {
@@ -2036,8 +2280,12 @@ bool FetchLyricsFromNetease(std::wstring const& cleanTitle,
             }
         }
         double durSec = s.GetDouble("duration", 0.0) / 1000.0;
-        bool am = effectiveArtist.empty() ||
-                  ArtistMatchesQuery(effectiveArtist, joinedArtists);
+        if (!TitleMatchScore(lyricQuery.title, name, lyricQuery.artist,
+                             joinedArtists)) {
+            continue;
+        }
+        bool am = ArtistMatchesQuery(lyricQuery.artist, joinedArtists,
+                                     lyricQuery.title);
         hits.push_back({id, name, joinedArtists, durSec, am});
     }
     std::stable_sort(hits.begin(), hits.end(),
@@ -2061,16 +2309,14 @@ bool FetchLyricsFromNetease(std::wstring const& cleanTitle,
         std::wstring lrcStr = Utf8ToWide(lrcObj->GetString("lyric"));
         if (lrcStr.empty()) continue;
         AppendLyricsCandidate(pool, seenIds, h.name, h.artists, h.durSec,
-                              lrcStr, lrcStr, L"NetEase", cleanTitle,
-                              effectiveTitle, effectiveArtist);
+                              lrcStr, lrcStr, L"NetEase", lyricQuery);
     }
     return true;
 }
 
-void FetchLyricsFromMusixmatch(std::wstring const& cleanTitle,
-                               std::wstring const& effectiveArtist,
+void FetchLyricsFromMusixmatch(std::wstring const& effectiveArtist,
                                std::wstring const& effectiveTitle,
-                               double durationSec,
+                               LyricQuery const& lyricQuery,
                                std::wstring const& userToken,
                                std::vector<LyricsCandidate>& pool,
                                std::set<std::wstring>& seenIds) {
@@ -2111,9 +2357,10 @@ void FetchLyricsFromMusixmatch(std::wstring const& cleanTitle,
         if (rawText.empty()) return false;
         size_t before = pool.size();
         AppendLyricsCandidate(
-            pool, seenIds, effectiveTitle, effectiveArtist, durationSec,
+            pool, seenIds, effectiveTitle, effectiveArtist,
+            lyricQuery.durationSec,
             syncedKind ? rawText : L"", syncedKind ? L"" : rawText,
-            L"Musixmatch", cleanTitle, effectiveTitle, effectiveArtist, true);
+            L"Musixmatch", lyricQuery, true);
         return pool.size() > before;
     };
 
@@ -2123,48 +2370,124 @@ void FetchLyricsFromMusixmatch(std::wstring const& cleanTitle,
 }
 
 CachedLyrics FinalizeLyricsCandidates(std::vector<LyricsCandidate> pool,
-                                      double durationSec) {
-    CachedLyrics res;
-    std::stable_sort(pool.begin(), pool.end(),
-                     [durationSec](LyricsCandidate const& a,
-                                   LyricsCandidate const& b) {
-                         if (a.artistMatched != b.artistMatched)
-                             return a.artistMatched > b.artistMatched;
-                         if (a.synced != b.synced) return a.synced > b.synced;
-                         if (durationSec > 10.0) {
-                             double da = a.durationSec > 0
-                                             ? std::abs(a.durationSec - durationSec)
-                                             : 999.0;
-                             double db = b.durationSec > 0
-                                             ? std::abs(b.durationSec - durationSec)
-                                             : 999.0;
-                             if (std::abs(da - db) > 1.0) return da < db;
-                         }
-                         return false;
+                                      double durationSec,
+                                      bool preferRomanized) {
+    struct Ranked {
+        LyricsCandidate c;
+        bool confident;
+        int kind;
+        int title;
+        double diff;
+    };
+    bool hasNative = false;
+    for (auto const& c : pool) {
+        hasNative = hasNative || (IsConfidentMatch(c, durationSec) &&
+                                  IsNativeScript(c.lines));
+    }
+    std::vector<Ranked> ranked;
+    for (auto& c : pool) {
+        Ranked r{};
+        r.confident = IsConfidentMatch(c, durationSec);
+        bool known = durationSec > 15.0 && c.durationSec > 15.0;
+        r.diff = known ? std::abs(c.durationSec - durationSec) : 6.0;
+        bool goodTiming = c.synced && r.diff <= 6.0;
+        bool native = IsNativeScript(c.lines);
+        // An English translation is not a romanized version.
+        bool translation =
+            IContainsWide(c.trackName, L"translat") ||
+            (hasNative && !native && LooksEnglish(c.lines));
+        bool preferred = !translation && (native != preferRomanized);
+        // Correct timing first (the bar and seeking need it), then the script.
+        r.kind = (goodTiming ? 8 : c.synced ? 4 : 0) + (preferred ? 2 : 0) +
+                 (translation ? 0 : 1);
+        r.title = std::min(c.titleScore, 2);
+        r.c = std::move(c);
+        ranked.push_back(std::move(r));
+    }
+    std::stable_sort(ranked.begin(), ranked.end(),
+                     [](Ranked const& a, Ranked const& b) {
+                         if (a.confident != b.confident) return a.confident;
+                         if (a.title != b.title) return a.title > b.title;
+                         if (a.kind != b.kind) return a.kind > b.kind;
+                         if (a.c.artistMatched != b.c.artistMatched)
+                             return a.c.artistMatched;
+                         return std::llround(a.diff) < std::llround(b.diff);
                      });
 
-    if (pool.size() > 14) pool.resize(14);
-
-    int pick = -1;
-    for (int i = 0; i < (int)pool.size(); i++) {
-        if (!pool[i].artistMatched) continue;
-        if (durationSec > 15.0 && pool[i].durationSec > 15.0 &&
-            std::abs(pool[i].durationSec - durationSec) > 35.0) {
-            continue;
-        }
-        pick = i;
-        break;
+    // The same text with the same timing is one choice in the switcher.
+    CachedLyrics res;
+    std::set<std::wstring> shown;
+    for (auto& r : ranked) {
+        std::wstring key =
+            std::to_wstring(std::llround(r.c.lines.front().timeSec));
+        for (auto const& line : r.c.lines) key += L"\n" + ToLowerWide(line.text);
+        if (!shown.insert(std::move(key)).second) continue;
+        if (res.candidates.empty() && r.confident) res.selectedIdx = 0;
+        res.candidates.push_back(std::move(r.c));
+        if (res.candidates.size() >= 14) break;
     }
-
-    res.candidates = std::move(pool);
-    res.selectedIdx = pick;
-    if (pick >= 0) {
+    if (res.selectedIdx == 0) {
         res.found = true;
-        res.synced = res.candidates[pick].synced;
-        res.source = res.candidates[pick].source;
-        res.lines = res.candidates[pick].lines;
+        res.synced = res.candidates[0].synced;
+        res.source = res.candidates[0].source;
+        res.lines = res.candidates[0].lines;
     }
     return res;
+}
+
+// Queries the enabled lyrics services. `currentDuration` is asked again after
+// the queries: players report a new track before its length.
+CachedLyrics LookupLyricsOnline(std::wstring const& title,
+                                std::wstring const& artist,
+                                std::function<double()> currentDuration,
+                                Settings const& s,
+                                bool& anyRemoteOk) {
+    std::wstring cleanTitle = CoreTitle(CleanTitleForLookup(title));
+    std::wstring cleanArtist = CleanArtistForLookup(artist);
+    // "Artist: Title" / "Artist - Title" by that same artist.
+    if (!cleanArtist.empty() && cleanTitle.size() > cleanArtist.size() + 2 &&
+        ToLowerWide(cleanTitle.substr(0, cleanArtist.size())) ==
+            ToLowerWide(cleanArtist)) {
+        std::wstring rest = TrimWide(cleanTitle.substr(cleanArtist.size()));
+        if (rest.size() > 2 && (rest[0] == L':' || rest[0] == L'-')) {
+            cleanTitle = TrimWide(rest.substr(1));
+        }
+    }
+    std::wstring splitArtist, splitTitle;
+    if (size_t dash = cleanTitle.find(L" - "); dash != std::wstring::npos) {
+        splitArtist = TrimWide(cleanTitle.substr(0, dash));
+        splitTitle = TrimWide(cleanTitle.substr(dash + 3));
+    }
+    std::wstring effectiveArtist =
+        !cleanArtist.empty() ? cleanArtist : splitArtist;
+    std::wstring effectiveTitle =
+        (!splitTitle.empty() && cleanArtist.empty()) ? splitTitle : cleanTitle;
+    LyricQuery query{title, cleanArtist, currentDuration()};
+
+    std::vector<LyricsCandidate> pool;
+    std::set<std::wstring> seenIds;
+    if (!s.musixmatchToken.empty()) {
+        FetchLyricsFromMusixmatch(effectiveArtist, effectiveTitle, query,
+                                  s.musixmatchToken, pool, seenIds);
+    }
+    if (s.lyricsOnlineLookup && !g_unloading.load()) {
+        if (FetchLyricsFromLrclib(cleanTitle, cleanArtist, splitArtist,
+                                  splitTitle, effectiveTitle, query, pool,
+                                  seenIds)) {
+            anyRemoteOk = true;
+        }
+    }
+    query.durationSec = currentDuration();
+    if (s.enableNeteaseLyrics && !g_unloading.load() &&
+        !HasConfidentSynced(pool, query.durationSec,
+                            s.preferRomanizedLyrics)) {
+        if (FetchLyricsFromNetease(effectiveArtist, effectiveTitle, query, pool,
+                                   seenIds)) {
+            anyRemoteOk = true;
+        }
+    }
+    return FinalizeLyricsCandidates(std::move(pool), query.durationSec,
+                                    s.preferRomanizedLyrics);
 }
 
 void SelectLyricsCandidate(int newIdx) {
@@ -2250,45 +2573,28 @@ void TriggerLyricsFetchAsync(std::wstring const& trackKey,
         }
         bool anyRemoteOk = false;
         if (!result.found && !g_unloading.load()) {
-            std::wstring cleanTitle = CleanTitleForLookup(title);
-            std::wstring cleanArtist = CleanArtistForLookup(artist);
-            std::wstring splitArtist, splitTitle;
-            if (size_t dash = cleanTitle.find(L" - ");
-                dash != std::wstring::npos) {
-                splitArtist = TrimWide(cleanTitle.substr(0, dash));
-                splitTitle = TrimWide(cleanTitle.substr(dash + 3));
+            // The new title arrives before the new length, which would still be
+            // the previous song's here. Also skips tracks passed over quickly.
+            for (int i = 0; i < 8; i++) {
+                Sleep(100);
+                if (g_unloading.load()) return;
             }
-            std::wstring effectiveArtist =
-                !cleanArtist.empty() ? cleanArtist : splitArtist;
-            std::wstring effectiveTitle =
-                (!splitTitle.empty() && cleanArtist.empty()) ? splitTitle
-                                                             : cleanTitle;
-
-            std::vector<LyricsCandidate> pool;
-            std::set<std::wstring> seenIds;
-
-            if (!s.musixmatchToken.empty()) {
-                FetchLyricsFromMusixmatch(cleanTitle, effectiveArtist,
-                                          effectiveTitle, durationSec,
-                                          s.musixmatchToken, pool, seenIds);
-            }
-            if (s.lyricsOnlineLookup && !g_unloading.load()) {
-                if (FetchLyricsFromLrclib(cleanTitle, cleanArtist, splitArtist,
-                                          splitTitle, effectiveArtist,
-                                          effectiveTitle, durationSec, pool,
-                                          seenIds)) {
-                    anyRemoteOk = true;
+            double lookupDuration = durationSec;
+            auto currentDuration = [&]() {
+                std::lock_guard<std::mutex> lock(g_stateMutex);
+                if (g_mediaState.trackKey == trackKey) {
+                    lookupDuration = g_mediaState.durationSec;
                 }
+                return lookupDuration;
+            };
+            {
+                std::lock_guard<std::mutex> lock(g_stateMutex);
+                if (g_mediaState.trackKey != trackKey) return;
             }
-            if (s.enableNeteaseLyrics && !g_unloading.load()) {
-                if (FetchLyricsFromNetease(cleanTitle, effectiveArtist,
-                                           effectiveTitle, pool, seenIds)) {
-                    anyRemoteOk = true;
-                }
-            }
-            result = FinalizeLyricsCandidates(std::move(pool), durationSec);
+            result = LookupLyricsOnline(title, artist, currentDuration, s,
+                                        anyRemoteOk);
             Wh_Log(L"Better Media Player: Lyrics('%s' - '%s', dur=%.0f) remoteOk=%d cands=%zu pick=%d lines=%zu src='%s'",
-                   title.c_str(), artist.c_str(), durationSec,
+                   title.c_str(), artist.c_str(), lookupDuration,
                    anyRemoteOk ? 1 : 0, result.candidates.size(),
                    result.selectedIdx, result.lines.size(),
                    result.source.c_str());
@@ -2309,7 +2615,8 @@ void TriggerLyricsFetchAsync(std::wstring const& trackKey,
             if (g_mediaState.trackKey != trackKey) return;
             // Don't overwrite if BrowserBridge already supplied synced YTM lyrics!
             if (g_mediaState.lyricsSource == L"YouTube Music" &&
-                g_mediaState.lyricsSynced && !result.synced) {
+                ((g_mediaState.lyricsSynced && !result.synced) ||
+                 !result.found)) {
                 g_mediaState.lyricsLoading = false;
             } else {
                 g_mediaState.lyricsLoading = false;
@@ -2675,10 +2982,14 @@ void HandleBridgeHttpClient(SOCKET client, BridgeStopFlag const& stop) {
                     updated = true;
                 }
                 if (next.hasLyrics && !next.lyrics.empty()) {
-                    bool match = next.title.empty() ||
-                                 IContainsWide(g_mediaState.title, next.title) ||
-                                 IContainsWide(next.title, g_mediaState.title);
-                    if (match && (!g_mediaState.lyricsSynced || next.lyricsSynced)) {
+                    bool match = !next.title.empty() &&
+                                 !g_mediaState.title.empty() &&
+                                 TitleMatchScore(g_mediaState.title,
+                                                 next.title) >= 2;
+                    // Never replaces a synced version that was found or picked.
+                    if (match && g_mediaState.lyricsSource != L"Off" &&
+                        (!g_mediaState.lyricsSynced ||
+                         g_mediaState.lyricsSource == L"YouTube Music")) {
                         g_mediaState.lyricsLoading = false;
                         g_mediaState.lyricsSynced = next.lyricsSynced;
                         g_mediaState.lyricsSource = L"YouTube Music";
@@ -4792,7 +5103,8 @@ struct TaskbarUiInstance {
     double dragStartY = 0.0;
     int dragStartLineIdx = -1;
     int dragTargetLineIdx = -1;
-    ULONGLONG lastDragSeekMs = 0;
+    std::wstring dragTrackKey;
+    std::vector<LyricLine> dragLines;  // The lyrics when the drag started.
 
     // Flyout Popups (separate: Lyrics-only popup vs Media Album Art & Info popup)
     enum class PopupKind { None, LyricsOnly, MediaInfo };
@@ -6235,7 +6547,9 @@ void BuildLyricsWidget(TaskbarUiInstance& ui, Settings const& s) {
         auto b = sender.try_as<Controls::Border>();
         if (!b) return;
 
-        auto pt = e.GetCurrentPoint(b).Position();
+        auto point = e.GetCurrentPoint(b);
+        if (!point.Properties().IsLeftButtonPressed()) return;
+        auto pt = point.Position();
         inst.dragPressed = true;
         inst.dragMoved = false;
         inst.dragStartX = pt.X;
@@ -6251,8 +6565,11 @@ void BuildLyricsWidget(TaskbarUiInstance& ui, Settings const& s) {
         double pos = ComputeLivePositionSec(ms);
         inst.dragStartLineIdx =
             ms.lyricsSynced ? FindActiveLyricIndex(ms.lyrics, pos) : -1;
+        if (inst.dragStartLineIdx < 0) inst.dragStartLineIdx = 0;
         inst.dragTargetLineIdx = inst.dragStartLineIdx;
-        inst.lastDragSeekMs = 0;
+        inst.dragTrackKey = ms.trackKey;
+        inst.dragLines = ms.lyricsSynced ? std::move(ms.lyrics)
+                                         : std::vector<LyricLine>{};
 
         b.CapturePointer(e.Pointer());
         e.Handled(true);
@@ -6280,8 +6597,8 @@ void BuildLyricsWidget(TaskbarUiInstance& ui, Settings const& s) {
         Settings curS = GetSettingsSnapshot();
         if (!curS.lyricsDragSeek) return;
 
-        auto ms = GetMediaStateSnapshot();
-        if (!ms.lyricsSynced || ms.lyrics.empty()) return;
+        auto const& lines = inst.dragLines;
+        if (lines.empty()) return;
 
         if (inst.lyricsDragTransform) {
             inst.lyricsDragTransform.X(std::clamp(dx * 0.35, -36.0, 36.0));
@@ -6296,21 +6613,15 @@ void BuildLyricsWidget(TaskbarUiInstance& ui, Settings const& s) {
             step = (int)std::floor(-dx / thresh);
         }
 
-        int base = inst.dragStartLineIdx >= 0 ? inst.dragStartLineIdx : 0;
-        int target = std::clamp(base + step, 0, (int)ms.lyrics.size() - 1);
+        // Only previews the line: the song seeks when the button is released.
+        int target = std::clamp(inst.dragStartLineIdx + step, 0,
+                                (int)lines.size() - 1);
         if (target != inst.dragTargetLineIdx) {
             inst.dragTargetLineIdx = target;
             if (inst.lyricsText) {
                 std::wstring arrow = step < 0 ? L"◀ " : (step > 0 ? L"▶ " : L"");
-                inst.lyricsText.Text(
-                    arrow + FormatSeconds(ms.lyrics[target].timeSec) + L"  " +
-                    ms.lyrics[target].text);
-            }
-            ULONGLONG now = GetTickCount64();
-            if (now - inst.lastDragSeekMs >= 160 &&
-                ms.lyrics[target].timeSec >= 0.0) {
-                inst.lastDragSeekMs = now;
-                SendPlayerSeekSeconds(ms.lyrics[target].timeSec);
+                inst.lyricsText.Text(arrow + FormatSeconds(lines[target].timeSec) +
+                                     L"  " + lines[target].text);
             }
         }
         e.Handled(true);
@@ -6324,6 +6635,8 @@ void BuildLyricsWidget(TaskbarUiInstance& ui, Settings const& s) {
         auto& inst = it->second;
         if (!inst.dragPressed) return;
         inst.dragPressed = false;
+        auto lines = std::exchange(inst.dragLines, {});
+        inst.lastMarqueeText.clear();
 
         if (auto b = sender.try_as<Controls::Border>()) {
             try { b.ReleasePointerCapture(e.Pointer()); } catch (...) {}
@@ -6336,11 +6649,13 @@ void BuildLyricsWidget(TaskbarUiInstance& ui, Settings const& s) {
                 ShowLyricsOnlyFlyout(inst, inst.lyricsBorder);
             }
         } else {
-            auto ms = GetMediaStateSnapshot();
-            if (ms.lyricsSynced && inst.dragTargetLineIdx >= 0 &&
-                inst.dragTargetLineIdx < (int)ms.lyrics.size() &&
-                ms.lyrics[inst.dragTargetLineIdx].timeSec >= 0.0) {
-                SendPlayerSeekSeconds(ms.lyrics[inst.dragTargetLineIdx].timeSec);
+            // Dragging back to the start line, or a track change meanwhile,
+            // leaves the song alone.
+            int target = inst.dragTargetLineIdx;
+            if (target != inst.dragStartLineIdx && target >= 0 &&
+                target < (int)lines.size() && lines[target].timeSec >= 0.0 &&
+                GetMediaStateSnapshot().trackKey == inst.dragTrackKey) {
+                SendPlayerSeekSeconds(lines[target].timeSec);
             }
             inst.lastActiveLyricIdx = -2;
             RefreshUiOnCurrentThread();
@@ -6348,8 +6663,23 @@ void BuildLyricsWidget(TaskbarUiInstance& ui, Settings const& s) {
         e.Handled(true);
     };
 
+    // The drag was taken away (not released): no seek.
+    auto cancelDrag = [hWndKey](winrt::Windows::Foundation::IInspectable const&,
+                                Input::PointerRoutedEventArgs const&) {
+        auto& store = GetThreadUiStorage();
+        auto it = store.instances.find(hWndKey);
+        if (it == store.instances.end() || !it->second.dragPressed) return;
+        auto& inst = it->second;
+        inst.dragPressed = false;
+        inst.dragLines.clear();
+        inst.lastMarqueeText.clear();
+        if (inst.lyricsDragTransform) inst.lyricsDragTransform.X(0.0);
+        inst.lastActiveLyricIdx = -2;
+        RefreshUiOnCurrentThread();
+    };
     border.PointerReleased(finishDrag);
-    border.PointerCanceled(finishDrag);
+    border.PointerCanceled(cancelDrag);
+    border.PointerCaptureLost(cancelDrag);
 
     border.PointerWheelChanged([](winrt::Windows::Foundation::IInspectable const&,
                                   Input::PointerRoutedEventArgs const& e) {
@@ -7059,6 +7389,7 @@ void LoadSettings() {
     next.enableLyrics = Wh_GetIntSetting(L"enableLyrics") != 0;
     next.lyricsOnlineLookup = Wh_GetIntSetting(L"lyricsOnlineLookup") != 0;
     next.enableNeteaseLyrics = (getStr(L"neteaseLyricsMode") != L"off");
+    next.preferRomanizedLyrics = (getStr(L"lyricsScript") != L"original");
     next.musixmatchToken = TrimWide(getStr(L"musixmatchToken"));
     next.lyricsDragSeek = Wh_GetIntSetting(L"lyricsDragSeek") != 0;
     next.lyricsDragThresholdPx =

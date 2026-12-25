@@ -191,14 +191,15 @@ A lightweight, event-driven Windows 11 taskbar media player and synced lyrics ba
 #include <functional>
 #include <list>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
 #include <sstream>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #undef GetCurrentTime
@@ -313,6 +314,181 @@ std::atomic<bool> g_unloading{false};
 Settings GetSettingsSnapshot() {
     std::lock_guard<std::mutex> lock(g_settingsMutex);
     return g_settings;
+}
+
+// ============================================================================
+// Thread & Unload Safety Plumbing
+// ============================================================================
+//
+// Everything that runs outside the taskbar UI threads goes through the helpers
+// below, so that the mod can be unloaded (or the process can exit) at any time
+// without leaving code running inside an unmapped DLL:
+//   - No std::thread object is kept in a global. A joinable std::thread that is
+//     destroyed at process exit calls std::terminate(), which used to crash
+//     every exiting explorer.exe process.
+//   - Every worker thread holds its own reference to this module and releases
+//     it with FreeLibraryAndExitThread().
+//   - Counters let Wh_ModUninit wait until all asynchronous work has finished.
+
+HANDLE g_stopEvent = nullptr;        // Manual-reset, signaled while unloading.
+HANDLE g_workerWakeEvent = nullptr;  // Auto-reset, wakes the coordinator.
+std::atomic<int> g_backgroundTasks{0};
+std::atomic<int> g_callbacksInFlight{0};
+std::atomic<bool> g_unloadIncomplete{false};
+
+enum : uint32_t {
+    kWakeFull = 1,    // Re-evaluate media sources and layout.
+    kWakeLayout = 2,  // Only re-check monitors / fullscreen windows.
+};
+std::atomic<uint32_t> g_wakeReasons{0};
+std::atomic<ULONGLONG> g_wakeAtTick{0};
+
+void WakeCoordinator() {
+    g_wakeReasons.fetch_or(kWakeFull, std::memory_order_acq_rel);
+    if (g_workerWakeEvent) SetEvent(g_workerWakeEvent);
+}
+
+void WakeCoordinatorForLayout() {
+    g_wakeReasons.fetch_or(kWakeLayout, std::memory_order_acq_rel);
+    if (g_workerWakeEvent) SetEvent(g_workerWakeEvent);
+}
+
+// Asks the coordinator for a full pass after a short delay (e.g. to pick up
+// the new state after a transport command) without parking a thread in Sleep.
+void WakeCoordinatorIn(DWORD delayMs) {
+    ULONGLONG at = GetTickCount64() + delayMs;
+    ULONGLONG cur = g_wakeAtTick.load(std::memory_order_acquire);
+    while ((cur == 0 || at < cur) &&
+           !g_wakeAtTick.compare_exchange_weak(cur, at,
+                                               std::memory_order_acq_rel)) {
+    }
+    if (g_workerWakeEvent) SetEvent(g_workerWakeEvent);
+}
+
+// Waits up to `ms`; returns true if the mod is unloading.
+bool WaitForStop(DWORD ms) {
+    if (!g_stopEvent) {
+        Sleep(ms);
+        return g_unloading.load(std::memory_order_acquire);
+    }
+    return WaitForSingleObject(g_stopEvent, ms) != WAIT_TIMEOUT;
+}
+
+HMODULE AddRefThisModule() {
+    HMODULE module = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                       reinterpret_cast<LPCWSTR>(&g_unloading), &module);
+    return module;
+}
+
+// Last resort when something asynchronous could not be stopped in time:
+// keeping the DLL mapped costs a little memory, unmapping it under running
+// code crashes explorer.
+void PinThisModule() {
+    HMODULE module = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                           GET_MODULE_HANDLE_EX_FLAG_PIN,
+                       reinterpret_cast<LPCWSTR>(&g_unloading), &module);
+}
+
+// Counts callbacks that other components (SMTC event sources) invoke on their
+// own threads, so unload can wait for the ones that are still running.
+struct CallbackInFlightScope {
+    CallbackInFlightScope() {
+        g_callbacksInFlight.fetch_add(1, std::memory_order_acq_rel);
+    }
+    ~CallbackInFlightScope() {
+        g_callbacksInFlight.fetch_sub(1, std::memory_order_acq_rel);
+    }
+    CallbackInFlightScope(CallbackInFlightScope const&) = delete;
+    CallbackInFlightScope& operator=(CallbackInFlightScope const&) = delete;
+};
+
+struct ModThreadStart {
+    std::function<void()> fn;
+    HMODULE module = nullptr;
+    bool counted = false;
+};
+
+DWORD WINAPI ModThreadProc(LPVOID param) {
+    std::unique_ptr<ModThreadStart> start(static_cast<ModThreadStart*>(param));
+    HMODULE module = start->module;
+    bool counted = start->counted;
+    try {
+        start->fn();
+    } catch (...) {
+    }
+    start.reset();
+    if (counted) g_backgroundTasks.fetch_sub(1, std::memory_order_acq_rel);
+    if (module) FreeLibraryAndExitThread(module, 0);
+    return 0;
+}
+
+// Starts a thread that keeps this module loaded for as long as it runs.
+HANDLE StartModThread(std::function<void()> fn, bool counted) {
+    auto start = std::make_unique<ModThreadStart>();
+    start->fn = std::move(fn);
+    start->module = AddRefThisModule();
+    start->counted = counted;
+    if (counted) g_backgroundTasks.fetch_add(1, std::memory_order_acq_rel);
+    HANDLE thread =
+        CreateThread(nullptr, 0, ModThreadProc, start.get(), 0, nullptr);
+    if (!thread) {
+        if (counted) g_backgroundTasks.fetch_sub(1, std::memory_order_acq_rel);
+        if (start->module) FreeLibrary(start->module);
+        return nullptr;
+    }
+    start.release();
+    return thread;
+}
+
+// Fire-and-forget background work (network lookups, player commands).
+bool RunBackgroundTask(std::function<void()> fn) {
+    if (g_unloading.load(std::memory_order_acquire)) return false;
+    HANDLE thread = StartModThread(std::move(fn), true);
+    if (!thread) return false;
+    CloseHandle(thread);
+    return true;
+}
+
+// Waits for a worker thread to exit. A thread that does not exit in time keeps
+// running safely (it holds a module reference); that is recorded so the
+// handles it may still use are not closed underneath it.
+void JoinModThread(HANDLE& thread, DWORD timeoutMs) {
+    if (!thread) return;
+    if (WaitForSingleObject(thread, timeoutMs) != WAIT_OBJECT_0) {
+        g_unloadIncomplete.store(true, std::memory_order_release);
+    }
+    CloseHandle(thread);
+    thread = nullptr;
+}
+
+// COM multithreaded-apartment membership for a background task.
+struct MtaScope {
+    bool initialized = false;
+    MtaScope() {
+        initialized = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
+    }
+    ~MtaScope() {
+        if (initialized) CoUninitialize();
+    }
+    MtaScope(MtaScope const&) = delete;
+    MtaScope& operator=(MtaScope const&) = delete;
+};
+
+// Bounded replacement for IAsyncOperation::get(): a hung media app must not be
+// able to block a worker thread (and with it the mod's unload) forever.
+template <typename Async>
+auto WaitAsyncResult(Async const& op, DWORD timeoutMs) {
+    if (op.wait_for(std::chrono::milliseconds(timeoutMs)) ==
+        winrt::Windows::Foundation::AsyncStatus::Started) {
+        try {
+            op.Cancel();
+        } catch (...) {
+        }
+        throw winrt::hresult_error(HRESULT_FROM_WIN32(ERROR_TIMEOUT));
+    }
+    return op.GetResults();
 }
 
 // ============================================================================
@@ -696,6 +872,36 @@ struct QueueItem {
     bool isCurrent = false;
 };
 
+// Immutable, cheaply copyable byte buffer. MediaState snapshots are taken on
+// the taskbar UI thread several times a second and must not deep-copy the
+// album art every time.
+class SharedBytes {
+   public:
+    SharedBytes() = default;
+    SharedBytes(std::vector<uint8_t> bytes) { *this = std::move(bytes); }
+    SharedBytes& operator=(std::vector<uint8_t> bytes) {
+        if (bytes.empty()) {
+            data_.reset();
+        } else {
+            data_ = std::make_shared<const std::vector<uint8_t>>(
+                std::move(bytes));
+        }
+        return *this;
+    }
+
+    bool empty() const { return !data_ || data_->empty(); }
+    size_t size() const { return data_ ? data_->size() : 0; }
+    void clear() { data_.reset(); }
+
+    operator const std::vector<uint8_t>&() const {
+        [[clang::no_destroy]] static const std::vector<uint8_t> kEmpty;
+        return data_ ? *data_ : kEmpty;
+    }
+
+   private:
+    std::shared_ptr<const std::vector<uint8_t>> data_;
+};
+
 struct MediaState {
     uint64_t version = 0;
     MediaSourceKind source = MediaSourceKind::None;
@@ -719,7 +925,7 @@ struct MediaState {
     double durationSec = 0.0;
     ULONGLONG positionTickMs = 0;
 
-    std::vector<uint8_t> thumbnailBytes;
+    SharedBytes thumbnailBytes;
     uint64_t thumbnailHash = 0;
     uint64_t thumbnailVersion = 0;
     bool thumbIsStale = false;
@@ -796,10 +1002,15 @@ struct DispatchTarget {
     HMONITOR hMon = nullptr;
     bool isSecondary = false;
     winrt::Windows::System::DispatcherQueue dq{nullptr};
+    // Set while a refresh is queued on the target thread, so that a burst of
+    // state changes collapses into a single UI refresh.
+    std::shared_ptr<std::atomic<bool>> refreshPending;
 };
 
 std::mutex g_dispatchMutex;
-std::vector<DispatchTarget> g_dispatchTargets;
+// Holds COM references: never destroyed by a static destructor (those run
+// during process exit, when releasing them is not safe).
+[[clang::no_destroy]] std::vector<DispatchTarget> g_dispatchTargets;
 
 std::mutex g_monitorMutex;
 std::vector<MonitorSnapshot> g_monitors;
@@ -815,16 +1026,28 @@ void RegisterTaskbarDispatchTarget(HWND hWnd,
         if (t.hWnd == hWnd) {
             t.hMon = hMon;
             t.isSecondary = isSecondary;
-            t.dq = dq;
+            if (t.dq != dq) {
+                t.dq = dq;
+                t.refreshPending = std::make_shared<std::atomic<bool>>(false);
+            }
             return;
         }
     }
-    g_dispatchTargets.push_back({hWnd, hMon, isSecondary, dq});
+    // Forget taskbars that no longer exist (monitor unplugged, etc.).
+    std::erase_if(g_dispatchTargets, [](DispatchTarget const& t) {
+        return !IsWindow(t.hWnd);
+    });
+    g_dispatchTargets.push_back(
+        {hWnd, hMon, isSecondary, dq,
+         std::make_shared<std::atomic<bool>>(false)});
 }
 
 void ClearAllDispatchTargets() {
-    std::lock_guard<std::mutex> lock(g_dispatchMutex);
-    g_dispatchTargets.clear();
+    std::vector<DispatchTarget> old;
+    {
+        std::lock_guard<std::mutex> lock(g_dispatchMutex);
+        old.swap(g_dispatchTargets);
+    }
 }
 
 void RefreshUiOnCurrentThread();
@@ -838,15 +1061,74 @@ void NotifyAllTaskbars() {
     }
     for (auto const& t : copy) {
         if (!t.dq || !IsWindow(t.hWnd)) continue;
+        auto pending = t.refreshPending;
+        if (pending && pending->exchange(true, std::memory_order_acq_rel)) {
+            continue;  // A refresh is already queued for this taskbar.
+        }
+        bool queued = false;
         try {
-            t.dq.TryEnqueue([]() {
+            queued = t.dq.TryEnqueue([pending]() {
+                if (pending) pending->store(false, std::memory_order_release);
                 if (!g_unloading.load(std::memory_order_acquire)) {
                     RefreshUiOnCurrentThread();
                 }
             });
         } catch (...) {
         }
+        if (!queued && pending) {
+            pending->store(false, std::memory_order_release);
+        }
     }
+}
+
+// Unload step: makes sure no callback of ours is still queued on (or running
+// in) a taskbar thread's dispatcher before the DLL can be unmapped. Returns
+// false if that could not be confirmed.
+bool DrainTaskbarDispatchers() {
+    std::vector<DispatchTarget> copy;
+    {
+        std::lock_guard<std::mutex> lock(g_dispatchMutex);
+        copy = g_dispatchTargets;
+    }
+    bool drained = true;
+    for (auto const& t : copy) {
+        if (!t.dq || !IsWindow(t.hWnd)) continue;
+        if (GetWindowThreadProcessId(t.hWnd, nullptr) == GetCurrentThreadId()) {
+            drained = false;  // Cannot wait for our own thread.
+            continue;
+        }
+        HANDLE done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!done) {
+            drained = false;
+            continue;
+        }
+        bool queued = false;
+        try {
+            // Low priority: runs after everything that was queued before it.
+            queued = t.dq.TryEnqueue(
+                winrt::Windows::System::DispatcherQueuePriority::Low,
+                [done]() { SetEvent(done); });
+        } catch (...) {
+        }
+        if (!queued) {
+            // The queue is shut down: nothing of ours can run on it anymore.
+            CloseHandle(done);
+            continue;
+        }
+        if (WaitForSingleObject(done, 3000) != WAIT_OBJECT_0) {
+            drained = false;  // Leak `done`: the marker may still fire.
+            continue;
+        }
+        CloseHandle(done);
+        // Round trip through the thread's message loop, so the dispatcher has
+        // returned from the marker and released it.
+        DWORD_PTR result = 0;
+        if (!SendMessageTimeoutW(t.hWnd, WM_NULL, 0, 0, SMTO_ABORTIFHUNG, 3000,
+                                 &result)) {
+            drained = false;
+        }
+    }
+    return drained;
 }
 
 // ============================================================================
@@ -1087,6 +1369,40 @@ struct HttpResponse {
     std::string body;
 };
 
+std::mutex g_httpSessionMutex;
+HINTERNET g_httpSessionLocal = nullptr;   // Loopback players, never proxied.
+HINTERNET g_httpSessionRemote = nullptr;  // Lyrics / artwork services.
+
+HINTERNET GetHttpSession(bool local) {
+    std::lock_guard<std::mutex> lock(g_httpSessionMutex);
+    HINTERNET& session = local ? g_httpSessionLocal : g_httpSessionRemote;
+    if (!session && !local) {
+        session = WinHttpOpen(L"BetterMediaPlayer/1.0 (Windhawk)",
+                              WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                              WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS,
+                              0);
+    }
+    if (!session) {
+        session = WinHttpOpen(L"BetterMediaPlayer/1.0 (Windhawk)",
+                              WINHTTP_ACCESS_TYPE_NO_PROXY,
+                              WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS,
+                              0);
+    }
+    return session;
+}
+
+void CloseHttpSessions() {
+    std::lock_guard<std::mutex> lock(g_httpSessionMutex);
+    if (g_httpSessionLocal) {
+        WinHttpCloseHandle(g_httpSessionLocal);
+        g_httpSessionLocal = nullptr;
+    }
+    if (g_httpSessionRemote) {
+        WinHttpCloseHandle(g_httpSessionRemote);
+        g_httpSessionRemote = nullptr;
+    }
+}
+
 HttpResponse HttpGet(std::wstring_view host,
                      INTERNET_PORT port,
                      std::wstring_view path,
@@ -1094,15 +1410,11 @@ HttpResponse HttpGet(std::wstring_view host,
                      int timeoutMs = 4000,
                      std::wstring_view extraHeaders = L"") {
     HttpResponse resp;
-    HINTERNET hSession = WinHttpOpen(
-        L"BetterMediaPlayer/1.0 (Windhawk)", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-        WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!hSession) {
-        hSession = WinHttpOpen(L"BetterMediaPlayer/1.0 (Windhawk)",
-                               WINHTTP_ACCESS_TYPE_NO_PROXY,
-                               WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS,
-                               0);
-    }
+    if (g_unloading.load(std::memory_order_acquire)) return resp;
+
+    // The local players (VLC / MPC-HC web interfaces) are polled about once a
+    // second, so sessions are shared instead of being opened per request.
+    HINTERNET hSession = GetHttpSession(host == L"127.0.0.1");
     if (!hSession) {
         if (host != L"127.0.0.1") {
             Wh_Log(L"Better Media Player: WinHttpOpen failed err=%lu",
@@ -1111,8 +1423,6 @@ HttpResponse HttpGet(std::wstring_view host,
         return resp;
     }
 
-    WinHttpSetTimeouts(hSession, timeoutMs, timeoutMs, timeoutMs, timeoutMs);
-
     std::wstring hostStr(host);
     HINTERNET hConnect = WinHttpConnect(hSession, hostStr.c_str(), port, 0);
     if (!hConnect) {
@@ -1120,7 +1430,6 @@ HttpResponse HttpGet(std::wstring_view host,
             Wh_Log(L"Better Media Player: WinHttpConnect(%s) failed err=%lu",
                    hostStr.c_str(), GetLastError());
         }
-        WinHttpCloseHandle(hSession);
         return resp;
     }
 
@@ -1135,9 +1444,10 @@ HttpResponse HttpGet(std::wstring_view host,
                    hostStr.c_str(), GetLastError());
         }
         WinHttpCloseHandle(hConnect);
-        WinHttpCloseHandle(hSession);
         return resp;
     }
+
+    WinHttpSetTimeouts(hRequest, timeoutMs, timeoutMs, timeoutMs, timeoutMs);
 
     std::wstring hdrCopy(extraHeaders);
     LPCWSTR hdrs = hdrCopy.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS
@@ -1176,7 +1486,6 @@ HttpResponse HttpGet(std::wstring_view host,
 
     WinHttpCloseHandle(hRequest);
     WinHttpCloseHandle(hConnect);
-    WinHttpCloseHandle(hSession);
     return resp;
 }
 
@@ -1931,7 +2240,8 @@ void TriggerLyricsFetchAsync(std::wstring const& trackKey,
     }
     NotifyAllTaskbars();
 
-    std::thread([seq, trackKey, title, artist, filePath, durationSec, s]() {
+    bool started = RunBackgroundTask([seq, trackKey, title, artist, filePath,
+                                      durationSec, s]() {
         CachedLyrics result;
         if (!filePath.empty()) {
             if (auto local = TryLoadSidecarLyrics(filePath)) {
@@ -2012,7 +2322,16 @@ void TriggerLyricsFetchAsync(std::wstring const& trackKey,
             g_mediaState.version = ++g_nextVersion;
         }
         NotifyAllTaskbars();
-    }).detach();
+    });
+
+    if (!started) {
+        // No lookup is running, so don't leave the UI in the loading state.
+        std::lock_guard<std::mutex> lock(g_stateMutex);
+        if (g_mediaState.trackKey == trackKey) {
+            g_mediaState.lyricsLoading = false;
+            g_mediaState.version = ++g_nextVersion;
+        }
+    }
 }
 
 // ============================================================================
@@ -2158,8 +2477,8 @@ void TriggerArtworkFetchAsync(std::wstring const& trackKey,
     }
 
     uint64_t seq = g_artworkRequestSeq.fetch_add(1) + 1;
-    std::thread([seq, trackKey, normKey, title, artist, settleDelayMs]() {
-        if (settleDelayMs > 0) Sleep((DWORD)settleDelayMs);
+    RunBackgroundTask([seq, trackKey, normKey, title, artist, settleDelayMs]() {
+        if (settleDelayMs > 0 && WaitForStop((DWORD)settleDelayMs)) return;
         if (g_unloading.load() || g_artworkRequestSeq.load() != seq) return;
 
         {
@@ -2204,7 +2523,7 @@ void TriggerArtworkFetchAsync(std::wstring const& trackKey,
                    title.c_str());
             NotifyAllTaskbars();
         }
-    }).detach();
+    });
 }
 
 // ============================================================================
@@ -2229,9 +2548,12 @@ struct BridgePayload {
 std::mutex g_bridgeMutex;
 BridgePayload g_bridgeData;
 std::deque<std::string> g_bridgePendingCommands;
-std::atomic<SOCKET> g_bridgeListenSocket{INVALID_SOCKET};
-std::thread g_bridgeThread;
-std::atomic<bool> g_bridgeStop{false};
+
+// Bridge server thread state, guarded by g_backendMutex.
+using BridgeStopFlag = std::shared_ptr<std::atomic<bool>>;
+HANDLE g_bridgeThread = nullptr;
+BridgeStopFlag g_bridgeStopFlag;
+int g_bridgeRunningPort = 0;
 
 void EnqueueBrowserBridgeCommand(std::string jsonCmd) {
     std::lock_guard<std::mutex> lock(g_bridgeMutex);
@@ -2239,15 +2561,32 @@ void EnqueueBrowserBridgeCommand(std::string jsonCmd) {
     if (g_bridgePendingCommands.size() > 8) g_bridgePendingCommands.pop_front();
 }
 
-void HandleBridgeHttpClient(SOCKET client) {
+void HandleBridgeHttpClient(SOCKET client, BridgeStopFlag const& stop) {
     DWORD tv = 1500;
     setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv, sizeof(tv));
+    setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, (const char*)&tv, sizeof(tv));
 
     std::string req;
     char buf[4096];
     int headerEnd = -1;
     size_t contentLength = 0;
+    // A slow or stalled client gets a few seconds in total, not per read, and
+    // the wait is sliced so a stop request is noticed quickly: the server is
+    // single-threaded and must stay stoppable.
+    const ULONGLONG deadline = GetTickCount64() + 3000;
     while (req.size() < 512 * 1024) {
+        if (stop->load(std::memory_order_acquire) ||
+            GetTickCount64() > deadline) {
+            closesocket(client);
+            return;
+        }
+        fd_set readSet;
+        FD_ZERO(&readSet);
+        FD_SET(client, &readSet);
+        timeval slice{0, 200 * 1000};
+        int ready = select(0, &readSet, nullptr, nullptr, &slice);
+        if (ready == 0) continue;  // Nothing yet: re-check stop / deadline.
+        if (ready == SOCKET_ERROR) break;
         int n = recv(client, buf, sizeof(buf), 0);
         if (n <= 0) break;
         req.append(buf, n);
@@ -2380,7 +2719,7 @@ void HandleBridgeHttpClient(SOCKET client) {
                     }
                     if (!alreadyTried) {
                         std::wstring artUrl = next.artworkUrl;
-                        std::thread([artUrl, targetTrackKey]() {
+                        RunBackgroundTask([artUrl, targetTrackKey]() {
                             auto bytes = HttpGetUrlBytes(artUrl, 4500);
                             if (bytes.empty() || g_unloading.load()) return;
                             bool changed = false;
@@ -2399,7 +2738,7 @@ void HandleBridgeHttpClient(SOCKET client) {
                                 }
                             }
                             if (changed) NotifyAllTaskbars();
-                        }).detach();
+                        });
                     }
                 }
             }
@@ -2425,57 +2764,103 @@ void HandleBridgeHttpClient(SOCKET client) {
     closesocket(client);
 }
 
-void StartBrowserBridgeServer() {
-    Settings s = GetSettingsSnapshot();
-    if (!s.enableBrowserBridge || g_bridgeThread.joinable()) return;
+SOCKET OpenBridgeListenSocket(int port) {
+    SOCKET srv = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (srv == INVALID_SOCKET) return INVALID_SOCKET;
 
-    g_bridgeStop.store(false);
-    g_bridgeThread = std::thread([port = s.browserBridgePort]() {
-        WSADATA wsa{};
-        if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return;
+    // Exclusive: with SO_REUSEADDR Windows lets several sockets bind the same
+    // port and hands each connection to an arbitrary one of them.
+    BOOL exclusive = TRUE;
+    setsockopt(srv, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char*)&exclusive,
+               sizeof(exclusive));
 
-        SOCKET srv = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-        if (srv == INVALID_SOCKET) {
-            WSACleanup();
-            return;
-        }
-        BOOL reuse = TRUE;
-        setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, (const char*)&reuse,
-                   sizeof(reuse));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons((u_short)port);
 
-        sockaddr_in addr{};
-        addr.sin_family = AF_INET;
-        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        addr.sin_port = htons((u_short)port);
-
-        if (bind(srv, (sockaddr*)&addr, sizeof(addr)) != 0 ||
-            listen(srv, 4) != 0) {
-            closesocket(srv);
-            WSACleanup();
-            return;
-        }
-
-        g_bridgeListenSocket.store(srv);
-        while (!g_bridgeStop.load(std::memory_order_acquire)) {
-            SOCKET client = accept(srv, nullptr, nullptr);
-            if (client == INVALID_SOCKET) break;
-            HandleBridgeHttpClient(client);
-        }
-
-        SOCKET sClose = g_bridgeListenSocket.exchange(INVALID_SOCKET);
-        if (sClose != INVALID_SOCKET) closesocket(sClose);
-        WSACleanup();
-    });
+    // Non-blocking, so accept() can never park the thread (a client that
+    // resets between select() and accept() would otherwise block it).
+    u_long nonBlocking = 1;
+    if (bind(srv, (sockaddr*)&addr, sizeof(addr)) != 0 ||
+        listen(srv, 4) != 0 ||
+        ioctlsocket(srv, FIONBIO, &nonBlocking) != 0) {
+        closesocket(srv);
+        return INVALID_SOCKET;
+    }
+    return srv;
 }
 
-void StopBrowserBridgeServer() {
-    g_bridgeStop.store(true);
-    SOCKET s = g_bridgeListenSocket.exchange(INVALID_SOCKET);
-    if (s != INVALID_SOCKET) {
-        closesocket(s);
+void BrowserBridgeThreadMain(int port, BridgeStopFlag stop) {
+    WSADATA wsa{};
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return;
+
+    auto stopped = [&stop]() {
+        return stop->load(std::memory_order_acquire);
+    };
+    auto pause = [&stopped](int ms) {
+        for (int waited = 0; waited < ms && !stopped(); waited += 100) {
+            Sleep(100);
+        }
+    };
+
+    SOCKET srv = INVALID_SOCKET;
+    while (!stopped()) {
+        if (srv == INVALID_SOCKET) {
+            srv = OpenBridgeListenSocket(port);
+            if (srv == INVALID_SOCKET) {
+                // Port busy (e.g. the previous instance of the mod is still
+                // closing it): keep retrying instead of giving up for good.
+                pause(2000);
+                continue;
+            }
+        }
+
+        fd_set readSet;
+        FD_ZERO(&readSet);
+        FD_SET(srv, &readSet);
+        timeval timeout{0, 200 * 1000};
+        int ready = select(0, &readSet, nullptr, nullptr, &timeout);
+        if (ready == SOCKET_ERROR) {
+            closesocket(srv);
+            srv = INVALID_SOCKET;
+            pause(500);
+            continue;
+        }
+        if (ready == 0) continue;
+
+        SOCKET client = accept(srv, nullptr, nullptr);
+        if (client == INVALID_SOCKET) continue;
+        // Accepted sockets inherit the non-blocking mode; the handler relies
+        // on blocking reads with timeouts.
+        u_long blocking = 0;
+        ioctlsocket(client, FIONBIO, &blocking);
+        HandleBridgeHttpClient(client, stop);
     }
-    if (g_bridgeThread.joinable()) {
-        g_bridgeThread.join();
+
+    if (srv != INVALID_SOCKET) closesocket(srv);
+    WSACleanup();
+}
+
+// Callers hold g_backendMutex.
+void StopBrowserBridgeLocked() {
+    if (g_bridgeStopFlag) {
+        g_bridgeStopFlag->store(true, std::memory_order_release);
+        g_bridgeStopFlag.reset();
+    }
+    JoinModThread(g_bridgeThread, 6000);
+    g_bridgeRunningPort = 0;
+}
+
+// Callers hold g_backendMutex.
+void StartBrowserBridgeLocked(int port) {
+    if (g_bridgeThread || port <= 0 || port > 65535) return;
+    auto stop = std::make_shared<std::atomic<bool>>(false);
+    g_bridgeThread = StartModThread(
+        [port, stop]() { BrowserBridgeThreadMain(port, stop); }, false);
+    if (g_bridgeThread) {
+        g_bridgeStopFlag = stop;
+        g_bridgeRunningPort = port;
     }
 }
 
@@ -2513,15 +2898,48 @@ struct NativePlayerInfo {
 
 std::wstring GetProcessBaseNameLower(DWORD pid) {
     if (!pid) return {};
-    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (!hProc) return {};
-    WCHAR path[MAX_PATH]{};
-    DWORD sz = ARRAYSIZE(path);
-    std::wstring res;
-    if (QueryFullProcessImageNameW(hProc, 0, path, &sz)) {
-        res = ToLowerWide(PathFindFileNameW(path));
+
+    // This is asked for every top-level window on every coordinator pass.
+    // Opening each process every time was the mod's main CPU cost, so results
+    // (including "cannot be opened") are remembered for a few seconds.
+    struct Entry {
+        std::wstring name;
+        ULONGLONG tick = 0;
+    };
+    static std::mutex s_mutex;
+    static std::unordered_map<DWORD, Entry> s_cache;
+    constexpr ULONGLONG kTtlMs = 4000;
+
+    const ULONGLONG now = GetTickCount64();
+    {
+        std::lock_guard<std::mutex> lock(s_mutex);
+        auto it = s_cache.find(pid);
+        if (it != s_cache.end() && now - it->second.tick < kTtlMs) {
+            return it->second.name;
+        }
     }
-    CloseHandle(hProc);
+
+    std::wstring res;
+    if (HANDLE hProc =
+            OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) {
+        WCHAR path[MAX_PATH]{};
+        DWORD sz = ARRAYSIZE(path);
+        if (QueryFullProcessImageNameW(hProc, 0, path, &sz)) {
+            res = ToLowerWide(PathFindFileNameW(path));
+        }
+        CloseHandle(hProc);
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(s_mutex);
+        if (s_cache.size() >= 1024) {
+            std::erase_if(s_cache, [now](auto const& kv) {
+                return now - kv.second.tick >= kTtlMs;
+            });
+            if (s_cache.size() >= 1024) s_cache.clear();
+        }
+        s_cache[pid] = Entry{res, now};
+    }
     return res;
 }
 
@@ -2979,7 +3397,7 @@ std::vector<uint8_t> ReadThumbnailBytes(
     Streams::IRandomAccessStreamReference const& thumbRef) {
     if (!thumbRef) return {};
     try {
-        auto stream = thumbRef.OpenReadAsync().get();
+        auto stream = WaitAsyncResult(thumbRef.OpenReadAsync(), 3000);
         if (!stream) return {};
         const uint64_t sz = stream.Size();
         constexpr uint64_t kMaxBytes = 24ULL * 1024ULL * 1024ULL;
@@ -2993,7 +3411,8 @@ std::vector<uint8_t> ReadThumbnailBytes(
             while (got < bytes.size()) {
                 const uint32_t want =
                     (uint32_t)std::min<size_t>(bytes.size() - got, 1u << 20);
-                const uint32_t n = reader.LoadAsync(want).get();
+                const uint32_t n =
+                    WaitAsyncResult(reader.LoadAsync(want), 3000);
                 if (n == 0) break;
                 reader.ReadBytes(winrt::array_view<uint8_t>(
                     bytes.data() + got, bytes.data() + got + n));
@@ -3002,7 +3421,8 @@ std::vector<uint8_t> ReadThumbnailBytes(
             bytes.resize(got);
         } else {
             while (bytes.size() < kMaxBytes) {
-                const uint32_t n = reader.LoadAsync(65536).get();
+                const uint32_t n =
+                    WaitAsyncResult(reader.LoadAsync(65536), 3000);
                 if (n == 0) break;
                 size_t cur = bytes.size();
                 bytes.resize(cur + n);
@@ -3047,6 +3467,14 @@ void UpdateFromSmtcSession(
     bool forceThumb = false) {
     if (!session || g_unloading.load(std::memory_order_acquire)) return;
 
+    // Called by the coordinator and by SMTC event callbacks on arbitrary RPC
+    // threads. One update at a time: a burst of property-change events would
+    // otherwise run several cross-process queries (and thumbnail reads) in
+    // parallel and apply their results out of order.
+    static std::mutex s_updateMutex;
+    std::lock_guard<std::mutex> updateLock(s_updateMutex);
+    if (g_unloading.load(std::memory_order_acquire)) return;
+
     std::wstring appId;
     try {
         appId = std::wstring(session.SourceAppUserModelId());
@@ -3056,7 +3484,7 @@ void UpdateFromSmtcSession(
     Control::GlobalSystemMediaTransportControlsSessionMediaProperties props{
         nullptr};
     try {
-        props = session.TryGetMediaPropertiesAsync().get();
+        props = WaitAsyncResult(session.TryGetMediaPropertiesAsync(), 2500);
     } catch (...) {
     }
     if (!props) return;
@@ -3160,6 +3588,7 @@ void UpdateFromSmtcSession(
     }
 
     bool thumbUpdatedOnSameTrack = false;
+    size_t storedThumbSize = 0;
     {
         std::lock_guard<std::mutex> lock(g_stateMutex);
         g_mediaState.source = MediaSourceKind::Smtc;
@@ -3206,14 +3635,14 @@ void UpdateFromSmtcSession(
             thumbUpdatedOnSameTrack = true;
         }
         g_mediaState.version = ++g_nextVersion;
+        storedThumbSize = g_mediaState.thumbnailBytes.size();
     }
 
     NotifyAllTaskbars();
     if (trackChanged) {
         Wh_Log(L"Better Media Player: SMTC track='%s' artist='%s' thumbBytes=%zu stale=%d hash=%llu",
-               title.c_str(), artist.c_str(),
-               g_mediaState.thumbnailBytes.size(), staleBrowserCover ? 1 : 0,
-               (unsigned long long)curHash);
+               title.c_str(), artist.c_str(), storedThumbSize,
+               staleBrowserCover ? 1 : 0, (unsigned long long)curHash);
         TriggerLyricsFetchAsync(newTrackKey, title, artist, L"", durSec);
         bool needOnlineArt = false;
         {
@@ -3227,50 +3656,77 @@ void UpdateFromSmtcSession(
         }
     } else if (thumbUpdatedOnSameTrack) {
         Wh_Log(L"Better Media Player: SMTC late thumb fetched (%zu bytes)",
-               g_mediaState.thumbnailBytes.size());
+               storedThumbSize);
     }
 }
 
+// The session the transport buttons act on. Only this accessor and
+// AttachSmtcSession touch g_smtcSession, and neither holds g_smtcMutex across
+// a call into another process: the taskbar UI thread takes this mutex, so it
+// must never be held while waiting on a (possibly hung) media app.
+Control::GlobalSystemMediaTransportControlsSession GetAttachedSmtcSession() {
+    std::lock_guard<std::mutex> lock(g_smtcMutex);
+    return g_smtcSession;
+}
+
+// Coordinator thread only.
 void AttachSmtcSession(
     Control::GlobalSystemMediaTransportControlsSession const& session) {
-    std::lock_guard<std::mutex> lock(g_smtcMutex);
-    if (g_smtcSession) {
+    Control::GlobalSystemMediaTransportControlsSession old{nullptr};
+    winrt::event_token oldMediaProps{}, oldPlayback{}, oldTimeline{};
+    {
+        std::lock_guard<std::mutex> lock(g_smtcMutex);
+        old = std::exchange(g_smtcSession, nullptr);
+        oldMediaProps = std::exchange(g_smtcMediaPropsToken, {});
+        oldPlayback = std::exchange(g_smtcPlaybackToken, {});
+        oldTimeline = std::exchange(g_smtcTimelineToken, {});
+    }
+    if (old) {
         try {
-            if (g_smtcMediaPropsToken.value)
-                g_smtcSession.MediaPropertiesChanged(g_smtcMediaPropsToken);
-            if (g_smtcPlaybackToken.value)
-                g_smtcSession.PlaybackInfoChanged(g_smtcPlaybackToken);
-            if (g_smtcTimelineToken.value)
-                g_smtcSession.TimelinePropertiesChanged(g_smtcTimelineToken);
+            if (oldMediaProps.value) old.MediaPropertiesChanged(oldMediaProps);
         } catch (...) {
         }
-        g_smtcMediaPropsToken = {};
-        g_smtcPlaybackToken = {};
-        g_smtcTimelineToken = {};
-        g_smtcSession = nullptr;
+        try {
+            if (oldPlayback.value) old.PlaybackInfoChanged(oldPlayback);
+        } catch (...) {
+        }
+        try {
+            if (oldTimeline.value) old.TimelinePropertiesChanged(oldTimeline);
+        } catch (...) {
+        }
+        old = nullptr;
     }
 
     if (!session || g_unloading.load(std::memory_order_acquire)) return;
-    g_smtcSession = session;
 
+    winrt::event_token mediaProps{}, playback{}, timeline{};
     try {
-        g_smtcMediaPropsToken = session.MediaPropertiesChanged(
+        mediaProps = session.MediaPropertiesChanged(
             [](Control::GlobalSystemMediaTransportControlsSession const& s,
                auto const&) {
+                CallbackInFlightScope inFlight;
                 if (!g_unloading.load()) UpdateFromSmtcSession(s, true);
             });
-        g_smtcPlaybackToken = session.PlaybackInfoChanged(
+        playback = session.PlaybackInfoChanged(
             [](Control::GlobalSystemMediaTransportControlsSession const& s,
                auto const&) {
+                CallbackInFlightScope inFlight;
                 if (!g_unloading.load()) UpdateFromSmtcSession(s);
             });
-        g_smtcTimelineToken = session.TimelinePropertiesChanged(
+        timeline = session.TimelinePropertiesChanged(
             [](Control::GlobalSystemMediaTransportControlsSession const& s,
                auto const&) {
+                CallbackInFlightScope inFlight;
                 if (!g_unloading.load()) UpdateFromSmtcSession(s);
             });
     } catch (...) {
     }
+
+    std::lock_guard<std::mutex> lock(g_smtcMutex);
+    g_smtcSession = session;
+    g_smtcMediaPropsToken = mediaProps;
+    g_smtcPlaybackToken = playback;
+    g_smtcTimelineToken = timeline;
 }
 
 Control::GlobalSystemMediaTransportControlsSession PickBestSmtcSession(
@@ -3388,15 +3844,32 @@ void ClearActiveMediaIfStale(bool immediate = false) {
 // Transport Control Actions (Play/Pause, Next, Prev, Seek, Queue Jump)
 // ============================================================================
 
-void WakeCoordinator();
+// These run on the taskbar UI thread (button clicks, lyric drags). Anything
+// that talks to another process - SMTC calls into the media app, HTTP to a
+// player's web interface - is handed to a background task, so an unresponsive
+// player can never freeze the taskbar.
+
+using SmtcSession = Control::GlobalSystemMediaTransportControlsSession;
+
+void RunSmtcCommand(std::function<void(SmtcSession const&)> command) {
+    auto session = GetAttachedSmtcSession();
+    if (!session) return;
+    RunBackgroundTask([session, command = std::move(command)]() mutable {
+        MtaScope mta;
+        // Released before the apartment is left.
+        SmtcSession target = std::move(session);
+        try {
+            command(target);
+        } catch (...) {
+        }
+    });
+}
 
 void SendPlayerPlayPause() {
     MediaState st = GetMediaStateSnapshot();
     if (st.source == MediaSourceKind::Smtc) {
-        std::lock_guard<std::mutex> lock(g_smtcMutex);
-        if (g_smtcSession) {
-            try { g_smtcSession.TryTogglePlayPauseAsync(); } catch (...) {}
-        }
+        RunSmtcCommand(
+            [](SmtcSession const& s) { s.TryTogglePlayPauseAsync(); });
     } else if (st.source == MediaSourceKind::Vlc) {
         Settings s = GetSettingsSnapshot();
         {
@@ -3407,7 +3880,7 @@ void SendPlayerPlayPause() {
             }
         }
         NotifyAllTaskbars();
-        std::thread([st, s]() {
+        RunBackgroundTask([hwnd = st.sourceHwnd, s]() {
             if (s.vlcHttpPort > 0) {
                 std::wstring hdr;
                 std::wstring pw = GetEffectiveVlcHttpPassword(s);
@@ -3424,30 +3897,24 @@ void SendPlayerPlayPause() {
                     return;
                 }
             }
-            if (st.sourceHwnd && IsWindow(st.sourceHwnd)) {
-                PostMessageW(st.sourceHwnd, WM_APPCOMMAND,
-                             (WPARAM)st.sourceHwnd,
+            if (hwnd && IsWindow(hwnd)) {
+                PostMessageW(hwnd, WM_APPCOMMAND, (WPARAM)hwnd,
                              MAKELPARAM(0, APPCOMMAND_MEDIA_PLAY_PAUSE));
             }
             WakeCoordinator();
-        }).detach();
+        });
     } else if (st.source == MediaSourceKind::MpcHc && st.sourceHwnd &&
                IsWindow(st.sourceHwnd)) {
         PostMessageW(st.sourceHwnd, WM_COMMAND, 889, 0);  // ID_PLAY_PLAYPAUSE
-        std::thread([]() { Sleep(80); WakeCoordinator(); }).detach();
+        WakeCoordinatorIn(80);
     }
 }
 
-void SendPlayerNext() {
-    MediaState st = GetMediaStateSnapshot();
-    if (st.source == MediaSourceKind::Smtc) {
-        std::lock_guard<std::mutex> lock(g_smtcMutex);
-        if (g_smtcSession) {
-            try { g_smtcSession.TrySkipNextAsync(); } catch (...) {}
-        }
-    } else if (st.source == MediaSourceKind::Vlc) {
-        Settings s = GetSettingsSnapshot();
-        std::thread([st, s]() {
+// Shared by Next / Previous: VLC web interface first, WM_APPCOMMAND fallback.
+void SendVlcTrackCommand(HWND hwnd, PCWSTR httpCommandPath, int appCommand) {
+    Settings s = GetSettingsSnapshot();
+    RunBackgroundTask(
+        [hwnd, s, path = std::wstring(httpCommandPath), appCommand]() {
             if (s.vlcHttpPort > 0) {
                 std::wstring hdr;
                 std::wstring pw = GetEffectiveVlcHttpPassword(s);
@@ -3457,70 +3924,49 @@ void SendPlayerNext() {
                           L"\r\n";
                 }
                 auto r = HttpGet(L"127.0.0.1", (INTERNET_PORT)s.vlcHttpPort,
-                                 L"/requests/status.json?command=pl_next",
-                                 false, 200, hdr);
+                                 path, false, 200, hdr);
                 if (r.statusCode == 200) {
-                    Sleep(80);
-                    WakeCoordinator();
+                    WakeCoordinatorIn(80);
                     return;
                 }
             }
-            if (st.sourceHwnd && IsWindow(st.sourceHwnd)) {
-                PostMessageW(st.sourceHwnd, WM_APPCOMMAND,
-                             (WPARAM)st.sourceHwnd,
-                             MAKELPARAM(0, APPCOMMAND_MEDIA_NEXTTRACK));
-                Sleep(120);
-                WakeCoordinator();
+            if (hwnd && IsWindow(hwnd)) {
+                PostMessageW(hwnd, WM_APPCOMMAND, (WPARAM)hwnd,
+                             MAKELPARAM(0, appCommand));
+                WakeCoordinatorIn(120);
             }
-        }).detach();
+        });
+}
+
+void SendPlayerNext() {
+    MediaState st = GetMediaStateSnapshot();
+    if (st.source == MediaSourceKind::Smtc) {
+        RunSmtcCommand([](SmtcSession const& s) { s.TrySkipNextAsync(); });
+    } else if (st.source == MediaSourceKind::Vlc) {
+        SendVlcTrackCommand(st.sourceHwnd,
+                            L"/requests/status.json?command=pl_next",
+                            APPCOMMAND_MEDIA_NEXTTRACK);
     } else if (st.source == MediaSourceKind::MpcHc && st.sourceHwnd &&
                IsWindow(st.sourceHwnd)) {
         PostMessageW(st.sourceHwnd, WM_APPCOMMAND, (WPARAM)st.sourceHwnd,
                      MAKELPARAM(0, APPCOMMAND_MEDIA_NEXTTRACK));
-        std::thread([]() { Sleep(120); WakeCoordinator(); }).detach();
+        WakeCoordinatorIn(120);
     }
 }
 
 void SendPlayerPrev() {
     MediaState st = GetMediaStateSnapshot();
     if (st.source == MediaSourceKind::Smtc) {
-        std::lock_guard<std::mutex> lock(g_smtcMutex);
-        if (g_smtcSession) {
-            try { g_smtcSession.TrySkipPreviousAsync(); } catch (...) {}
-        }
+        RunSmtcCommand([](SmtcSession const& s) { s.TrySkipPreviousAsync(); });
     } else if (st.source == MediaSourceKind::Vlc) {
-        Settings s = GetSettingsSnapshot();
-        std::thread([st, s]() {
-            if (s.vlcHttpPort > 0) {
-                std::wstring hdr;
-                std::wstring pw = GetEffectiveVlcHttpPassword(s);
-                if (!pw.empty()) {
-                    hdr = L"Authorization: Basic " +
-                          Utf8ToWide(Base64Encode(":" + WideToUtf8(pw))) +
-                          L"\r\n";
-                }
-                auto r = HttpGet(L"127.0.0.1", (INTERNET_PORT)s.vlcHttpPort,
-                                 L"/requests/status.json?command=pl_previous",
-                                 false, 200, hdr);
-                if (r.statusCode == 200) {
-                    Sleep(80);
-                    WakeCoordinator();
-                    return;
-                }
-            }
-            if (st.sourceHwnd && IsWindow(st.sourceHwnd)) {
-                PostMessageW(st.sourceHwnd, WM_APPCOMMAND,
-                             (WPARAM)st.sourceHwnd,
-                             MAKELPARAM(0, APPCOMMAND_MEDIA_PREVIOUSTRACK));
-                Sleep(120);
-                WakeCoordinator();
-            }
-        }).detach();
+        SendVlcTrackCommand(st.sourceHwnd,
+                            L"/requests/status.json?command=pl_previous",
+                            APPCOMMAND_MEDIA_PREVIOUSTRACK);
     } else if (st.source == MediaSourceKind::MpcHc && st.sourceHwnd &&
                IsWindow(st.sourceHwnd)) {
         PostMessageW(st.sourceHwnd, WM_APPCOMMAND, (WPARAM)st.sourceHwnd,
                      MAKELPARAM(0, APPCOMMAND_MEDIA_PREVIOUSTRACK));
-        std::thread([]() { Sleep(120); WakeCoordinator(); }).detach();
+        WakeCoordinatorIn(120);
     }
 }
 
@@ -3541,17 +3987,13 @@ void SendPlayerSeekSeconds(double targetSec) {
     NotifyAllTaskbars();
 
     if (st.source == MediaSourceKind::Smtc) {
-        std::lock_guard<std::mutex> lock(g_smtcMutex);
-        if (g_smtcSession) {
-            try {
-                int64_t ticks = (int64_t)std::llround(targetSec * 10000000.0);
-                g_smtcSession.TryChangePlaybackPositionAsync(ticks);
-            } catch (...) {
-            }
-        }
+        int64_t ticks = (int64_t)std::llround(targetSec * 10000000.0);
+        RunSmtcCommand([ticks](SmtcSession const& s) {
+            s.TryChangePlaybackPositionAsync(ticks);
+        });
     } else if (st.source == MediaSourceKind::Vlc) {
         Settings s = GetSettingsSnapshot();
-        std::thread([s, targetSec]() {
+        RunBackgroundTask([s, targetSec]() {
             if (s.vlcHttpPort <= 0) return;
             std::wstring hdr;
             std::wstring pw = GetEffectiveVlcHttpPassword(s);
@@ -3564,16 +4006,16 @@ void SendPlayerSeekSeconds(double targetSec) {
                                 std::to_wstring((long long)std::llround(targetSec));
             HttpGet(L"127.0.0.1", (INTERNET_PORT)s.vlcHttpPort, path, false, 200,
                     hdr);
-        }).detach();
+        });
     } else if (st.source == MediaSourceKind::MpcHc) {
         Settings s = GetSettingsSnapshot();
         int port = s.mpcHttpPort > 0 ? s.mpcHttpPort : ReadMpcHttpPortFromRegistry();
         if (port > 0) {
-            std::thread([port, targetSec]() {
+            RunBackgroundTask([port, targetSec]() {
                 std::wstring path = L"/command.html?wm_command=-1&position=" +
                                     FormatHmsPadded(targetSec);
                 HttpGet(L"127.0.0.1", (INTERNET_PORT)port, path, false, 200);
-            }).detach();
+            });
         }
     }
 }
@@ -3597,7 +4039,7 @@ void SendQueueItemActivate(QueueItem const& item) {
                                     std::to_string(item.index) + "}");
     } else if (st.source == MediaSourceKind::Vlc && !item.actionId.empty()) {
         Settings s = GetSettingsSnapshot();
-        std::thread([s, id = item.actionId]() {
+        RunBackgroundTask([s, id = item.actionId]() {
             if (s.vlcHttpPort <= 0) return;
             std::wstring hdr;
             std::wstring pw = GetEffectiveVlcHttpPassword(s);
@@ -3609,7 +4051,7 @@ void SendQueueItemActivate(QueueItem const& item) {
             HttpGet(L"127.0.0.1", (INTERNET_PORT)s.vlcHttpPort,
                     L"/requests/status.json?command=pl_play&id=" + id, false,
                     200, hdr);
-        }).detach();
+        });
     } else if (st.source == MediaSourceKind::MpcHc && !item.actionId.empty()) {
         // Launch file in existing MPC-HC instance
         ShellExecuteW(nullptr, L"open", item.actionId.c_str(), nullptr, nullptr,
@@ -3621,28 +4063,255 @@ void SendQueueItemActivate(QueueItem const& item) {
 // Background Coordinator Thread (SMTC + Native Players + Fullscreen Check)
 // ============================================================================
 
-std::thread g_workerThread;
-HANDLE g_workerWakeEvent = nullptr;
-HWINEVENTHOOK g_winEventFg = nullptr;
-HWINEVENTHOOK g_winEventLoc = nullptr;
-HWINEVENTHOOK g_winEventName = nullptr;
+// Backend threads. They are started lazily, when a taskbar UI is created in
+// this process, so the other explorer.exe processes (folder windows, etc.)
+// that load the mod run nothing at all. Guarded by g_backendMutex.
+std::mutex g_backendMutex;
+std::atomic<bool> g_backendStarted{false};
+HANDLE g_workerThread = nullptr;
+HANDLE g_eventThread = nullptr;
+std::atomic<DWORD> g_eventThreadId{0};
 
-void WakeCoordinator() {
-    if (g_workerWakeEvent) SetEvent(g_workerWakeEvent);
+// ----------------------------------------------------------------------------
+// WinEvent monitor thread
+// ----------------------------------------------------------------------------
+//
+// Out-of-context WinEvent callbacks are delivered through the message loop of
+// the thread that installed the hook, and only that thread can remove the
+// hook. The hooks therefore live on a dedicated thread. (Installing them from
+// Wh_ModAfterInit put a system-wide EVENT_OBJECT_LOCATIONCHANGE stream - every
+// mouse move - on explorer's main UI thread, and left the hooks installed on
+// unload, so the next event called into the unmapped DLL and crashed the
+// shell.)
+//
+// Only cheap, low-frequency signals are used: foreground changes, minimize /
+// restore, and location changes of the foreground window's process, which are
+// filtered down to "the foreground window started / stopped covering its
+// monitor". Everything else is picked up by the coordinator's regular poll.
+
+struct WinEventState {  // Event thread only.
+    HWINEVENTHOOK hookForeground = nullptr;
+    HWINEVENTHOOK hookMinimize = nullptr;
+    HWINEVENTHOOK hookFgLocation = nullptr;
+    HWND fgRoot = nullptr;
+    DWORD fgPid = 0;
+    bool fgCoversMonitor = false;
+};
+WinEventState g_winEventState;
+
+bool WindowCoversItsMonitor(HWND hWnd) {
+    if (!hWnd || !IsWindowVisible(hWnd) || IsIconic(hWnd)) return false;
+    RECT rc{};
+    if (!GetWindowRect(hWnd, &rc)) return false;
+    HMONITOR hMon = MonitorFromWindow(hWnd, MONITOR_DEFAULTTONULL);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!hMon || !GetMonitorInfoW(hMon, &mi)) return false;
+    RECT const& m = mi.rcMonitor;
+    return rc.left <= m.left + 2 && rc.top <= m.top + 2 &&
+           rc.right >= m.right - 2 && rc.bottom >= m.bottom - 2;
 }
 
 void CALLBACK WinEventMonitorProc(HWINEVENTHOOK,
                                   DWORD event,
-                                  HWND,
+                                  HWND hwnd,
+                                  LONG idObject,
+                                  LONG idChild,
+                                  DWORD,
+                                  DWORD);
+
+void RetargetForegroundLocationHook() {
+    auto& st = g_winEventState;
+    HWND fg = GetForegroundWindow();
+    HWND root = fg ? GetAncestor(fg, GA_ROOT) : nullptr;
+    DWORD pid = 0;
+    if (root) GetWindowThreadProcessId(root, &pid);
+    if (pid == GetCurrentProcessId()) {
+        // Explorer's own windows never count as fullscreen apps.
+        root = nullptr;
+        pid = 0;
+    }
+
+    st.fgRoot = root;
+    st.fgCoversMonitor = WindowCoversItsMonitor(root);
+    if (pid == st.fgPid && (st.hookFgLocation || !pid)) return;
+
+    if (st.hookFgLocation) {
+        UnhookWinEvent(st.hookFgLocation);
+        st.hookFgLocation = nullptr;
+    }
+    st.fgPid = pid;
+    if (pid) {
+        st.hookFgLocation = SetWinEventHook(
+            EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, nullptr,
+            WinEventMonitorProc, pid, 0, WINEVENT_OUTOFCONTEXT);
+    }
+}
+
+void CALLBACK WinEventMonitorProc(HWINEVENTHOOK,
+                                  DWORD event,
+                                  HWND hwnd,
                                   LONG idObject,
                                   LONG idChild,
                                   DWORD,
                                   DWORD) {
     if (g_unloading.load(std::memory_order_acquire)) return;
-    if (event == EVENT_SYSTEM_FOREGROUND ||
-        ((event == EVENT_OBJECT_LOCATIONCHANGE || event == EVENT_OBJECT_NAMECHANGE) &&
-         idObject == OBJID_WINDOW && idChild == CHILDID_SELF)) {
-        WakeCoordinator();
+    auto& st = g_winEventState;
+    switch (event) {
+        case EVENT_SYSTEM_FOREGROUND:
+            RetargetForegroundLocationHook();
+            WakeCoordinator();
+            break;
+
+        case EVENT_SYSTEM_MINIMIZESTART:
+        case EVENT_SYSTEM_MINIMIZEEND:
+            WakeCoordinatorForLayout();
+            break;
+
+        case EVENT_OBJECT_LOCATIONCHANGE: {
+            if (idObject != OBJID_WINDOW || idChild != CHILDID_SELF || !hwnd ||
+                hwnd != st.fgRoot) {
+                break;
+            }
+            bool covers = WindowCoversItsMonitor(hwnd);
+            if (covers != st.fgCoversMonitor) {
+                st.fgCoversMonitor = covers;
+                WakeCoordinatorForLayout();
+            }
+            break;
+        }
+    }
+}
+
+void WinEventThreadMain() {
+    MSG msg;
+    // Create the message queue before publishing the thread id, so the
+    // WM_QUIT that stops this thread cannot be lost.
+    PeekMessageW(&msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
+    g_eventThreadId.store(GetCurrentThreadId(), std::memory_order_release);
+
+    auto& st = g_winEventState;
+    st = WinEventState{};
+    st.hookForeground = SetWinEventHook(
+        EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr,
+        WinEventMonitorProc, 0, 0, WINEVENT_OUTOFCONTEXT);
+    st.hookMinimize = SetWinEventHook(
+        EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND, nullptr,
+        WinEventMonitorProc, 0, 0,
+        WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+    RetargetForegroundLocationHook();
+
+    while (!g_unloading.load(std::memory_order_acquire)) {
+        BOOL got = GetMessageW(&msg, nullptr, 0, 0);
+        if (got == 0 || got == -1) break;  // WM_QUIT or failure.
+        DispatchMessageW(&msg);
+    }
+
+    // Same thread that installed them: the only place this can succeed.
+    if (st.hookFgLocation) UnhookWinEvent(st.hookFgLocation);
+    if (st.hookMinimize) UnhookWinEvent(st.hookMinimize);
+    if (st.hookForeground) UnhookWinEvent(st.hookForeground);
+    st = WinEventState{};
+}
+
+// Callers hold g_backendMutex.
+void StopWinEventThreadLocked() {
+    if (!g_eventThread) return;
+    // The thread id cannot be reused while the handle is open and the thread
+    // has not exited, so posting to it is safe. Posting is repeated in case
+    // the thread had not published its id yet.
+    for (int attempt = 0; attempt < 50; attempt++) {
+        if (WaitForSingleObject(g_eventThread, 0) == WAIT_OBJECT_0) break;
+        if (DWORD tid = g_eventThreadId.load(std::memory_order_acquire)) {
+            PostThreadMessageW(tid, WM_QUIT, 0, 0);
+        }
+        if (WaitForSingleObject(g_eventThread, 100) == WAIT_OBJECT_0) break;
+    }
+    JoinModThread(g_eventThread, 0);
+    g_eventThreadId.store(0, std::memory_order_release);
+}
+
+// ----------------------------------------------------------------------------
+// Coordinator thread
+// ----------------------------------------------------------------------------
+
+// Sleeps until the next pass is due. Returns false when the mod is unloading.
+// Wake-ups are rate limited: however many events arrive, full passes stay at
+// least kMinFullSpacingMs apart, and layout-only wake-ups just re-check the
+// monitors instead of re-scanning every media source.
+bool CoordinatorWait(DWORD intervalMs) {
+    constexpr DWORD kMinFullSpacingMs = 200;
+    constexpr DWORD kLayoutSettleMs = 60;
+
+    const ULONGLONG start = GetTickCount64();
+    HANDLE handles[2] = {g_stopEvent, g_workerWakeEvent};
+    for (;;) {
+        const ULONGLONG now = GetTickCount64();
+        ULONGLONG deadline = start + intervalMs;
+        const ULONGLONG wakeAt = g_wakeAtTick.load(std::memory_order_acquire);
+        if (wakeAt && wakeAt < deadline) deadline = wakeAt;
+        if (now >= deadline) break;
+
+        DWORD r = WaitForMultipleObjects(2, handles, FALSE,
+                                         (DWORD)(deadline - now));
+        if (r == WAIT_TIMEOUT) break;
+        if (r != WAIT_OBJECT_0 + 1) return false;  // Stop requested / failure.
+
+        const uint32_t reasons =
+            g_wakeReasons.exchange(0, std::memory_order_acq_rel);
+        if (reasons & kWakeFull) {
+            const ULONGLONG elapsed = GetTickCount64() - start;
+            if (elapsed < kMinFullSpacingMs &&
+                WaitForStop((DWORD)(kMinFullSpacingMs - elapsed))) {
+                return false;
+            }
+            break;
+        }
+        if (reasons & kWakeLayout) {
+            // Let the window finish its transition, then re-check.
+            if (WaitForStop(kLayoutSettleMs)) return false;
+            if (RefreshMonitorAndFullscreenState()) NotifyAllTaskbars();
+        }
+        // Otherwise a delayed wake was scheduled: loop to pick up the deadline.
+    }
+
+    // A full pass follows; requests made up to now are covered by it.
+    g_wakeReasons.store(0, std::memory_order_release);
+    ULONGLONG wakeAt = g_wakeAtTick.load(std::memory_order_acquire);
+    if (wakeAt && wakeAt <= GetTickCount64()) {
+        g_wakeAtTick.compare_exchange_strong(wakeAt, 0,
+                                             std::memory_order_acq_rel);
+    }
+    return !g_unloading.load(std::memory_order_acquire);
+}
+
+// Coordinator thread only. Retried periodically: at sign-in the request can
+// fail because the media session service is not up yet, and giving up for good
+// left SMTC sources dead until the mod was restarted.
+void TryAcquireSmtcManager() {
+    static ULONGLONG s_lastAttemptTick = 0;
+    const ULONGLONG now = GetTickCount64();
+    if (s_lastAttemptTick && now - s_lastAttemptTick < 5000) return;
+    s_lastAttemptTick = now;
+
+    try {
+        auto mgr = WaitAsyncResult(
+            Control::GlobalSystemMediaTransportControlsSessionManager::
+                RequestAsync(),
+            5000);
+        if (!mgr) return;
+        g_smtcSessionsChangedToken =
+            mgr.SessionsChanged([](auto const&, auto const&) {
+                CallbackInFlightScope inFlight;
+                WakeCoordinator();
+            });
+        g_smtcCurrentChangedToken =
+            mgr.CurrentSessionChanged([](auto const&, auto const&) {
+                CallbackInFlightScope inFlight;
+                WakeCoordinator();
+            });
+        g_smtcMgr = mgr;
+    } catch (...) {
     }
 }
 
@@ -3650,26 +4319,11 @@ void CoordinatorThreadMain() {
     winrt::init_apartment(winrt::apartment_type::multi_threaded);
 
     Settings s = GetSettingsSnapshot();
-    if (s.enableSmtc) {
-        try {
-            g_smtcMgr =
-                Control::GlobalSystemMediaTransportControlsSessionManager::
-                    RequestAsync()
-                        .get();
-            if (g_smtcMgr) {
-                g_smtcSessionsChangedToken = g_smtcMgr.SessionsChanged(
-                    [](auto const&, auto const&) { WakeCoordinator(); });
-                g_smtcCurrentChangedToken = g_smtcMgr.CurrentSessionChanged(
-                    [](auto const&, auto const&) { WakeCoordinator(); });
-            }
-        } catch (...) {
-        }
-    }
-
     RefreshMonitorAndFullscreenState();
 
     while (!g_unloading.load(std::memory_order_acquire)) {
         s = GetSettingsSnapshot();
+        if (s.enableSmtc && !g_smtcMgr) TryAcquireSmtcManager();
 
         // 1. Check Fullscreen & Monitor Topology
         if (RefreshMonitorAndFullscreenState()) {
@@ -3783,37 +4437,82 @@ void CoordinatorThreadMain() {
         }
 
         // Idle wait: 450ms when native player active (fast close/time sync),
-        // 900ms otherwise, woken immediately by SMTC or WinEvent hooks.
-        WaitForSingleObject(g_workerWakeEvent, nativeMatched ? 450 : 950);
+        // 950ms otherwise, woken early by SMTC or WinEvent notifications.
+        if (!CoordinatorWait(nativeMatched ? 450 : 950)) break;
     }
 
-    {
-        std::lock_guard<std::mutex> lock(g_smtcMutex);
-        if (g_smtcSession) {
-            try {
-                if (g_smtcMediaPropsToken.value)
-                    g_smtcSession.MediaPropertiesChanged(g_smtcMediaPropsToken);
-                if (g_smtcPlaybackToken.value)
-                    g_smtcSession.PlaybackInfoChanged(g_smtcPlaybackToken);
-                if (g_smtcTimelineToken.value)
-                    g_smtcSession.TimelinePropertiesChanged(g_smtcTimelineToken);
-            } catch (...) {
-            }
-            g_smtcSession = nullptr;
+    // Detach from SMTC. g_unloading is set, so this only revokes the handlers.
+    AttachSmtcSession(nullptr);
+    if (g_smtcMgr) {
+        try {
+            if (g_smtcSessionsChangedToken.value)
+                g_smtcMgr.SessionsChanged(g_smtcSessionsChangedToken);
+        } catch (...) {
         }
-        if (g_smtcMgr) {
-            try {
-                if (g_smtcSessionsChangedToken.value)
-                    g_smtcMgr.SessionsChanged(g_smtcSessionsChangedToken);
-                if (g_smtcCurrentChangedToken.value)
-                    g_smtcMgr.CurrentSessionChanged(g_smtcCurrentChangedToken);
-            } catch (...) {
-            }
-            g_smtcMgr = nullptr;
+        try {
+            if (g_smtcCurrentChangedToken.value)
+                g_smtcMgr.CurrentSessionChanged(g_smtcCurrentChangedToken);
+        } catch (...) {
         }
+        g_smtcSessionsChangedToken = {};
+        g_smtcCurrentChangedToken = {};
+        g_smtcMgr = nullptr;
     }
 
     winrt::uninit_apartment();
+}
+
+// Starts the coordinator, the WinEvent thread and the browser bridge the first
+// time a taskbar UI exists in this process. Called on taskbar UI threads, so
+// it never waits: if the lock is busy the next refresh simply tries again.
+void EnsureBackendStarted() {
+    if (g_backendStarted.load(std::memory_order_acquire) ||
+        g_unloading.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::unique_lock<std::mutex> lock(g_backendMutex, std::try_to_lock);
+    if (!lock.owns_lock()) return;
+    if (g_backendStarted.load(std::memory_order_acquire) ||
+        g_unloading.load(std::memory_order_acquire)) {
+        return;
+    }
+    g_backendStarted.store(true, std::memory_order_release);
+
+    g_workerThread = StartModThread(CoordinatorThreadMain, false);
+    g_eventThread = StartModThread(WinEventThreadMain, false);
+
+    Settings s = GetSettingsSnapshot();
+    if (s.enableBrowserBridge) StartBrowserBridgeLocked(s.browserBridgePort);
+    Wh_Log(L"Better Media Player: Backend started");
+}
+
+// Applies a changed bridge port / enable setting without touching the server
+// when nothing relevant changed.
+void SyncBrowserBridgeWithSettings() {
+    std::lock_guard<std::mutex> lock(g_backendMutex);
+    if (!g_backendStarted.load(std::memory_order_acquire) ||
+        g_unloading.load(std::memory_order_acquire)) {
+        return;
+    }
+    Settings s = GetSettingsSnapshot();
+    int wantPort = s.enableBrowserBridge ? s.browserBridgePort : 0;
+    if (wantPort == g_bridgeRunningPort) return;
+    StopBrowserBridgeLocked();
+    StartBrowserBridgeLocked(wantPort);
+}
+
+// Unload: stops every backend thread. g_unloading is already set.
+void StopBackend() {
+    std::lock_guard<std::mutex> lock(g_backendMutex);
+    if (g_stopEvent) SetEvent(g_stopEvent);
+    if (g_workerWakeEvent) SetEvent(g_workerWakeEvent);
+    if (g_bridgeStopFlag) {
+        g_bridgeStopFlag->store(true, std::memory_order_release);
+    }
+
+    StopWinEventThreadLocked();
+    JoinModThread(g_workerThread, 12000);
+    StopBrowserBridgeLocked();
 }
 
 // ============================================================================
@@ -5841,6 +6540,8 @@ void EnsureTaskbarUiCreated(HWND hWnd, bool isSecondary, XamlRoot const& xr) {
 
     RegisterTaskbarDispatchTarget(hWnd, isSecondary,
                                   winrt::Windows::System::DispatcherQueue::GetForCurrentThread());
+    // This process owns a taskbar: make sure the media backend is running.
+    EnsureBackendStarted();
 
     auto& store = GetThreadUiStorage();
     auto& ui = store.instances[hWnd];
@@ -6400,6 +7101,13 @@ BOOL Wh_ModInit() {
     Wh_Log(L"Better Media Player: Wh_ModInit");
     LoadSettings();
 
+    g_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    g_workerWakeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!g_stopEvent || !g_workerWakeEvent) {
+        Wh_Log(L"Better Media Player: Failed to create events");
+        return FALSE;
+    }
+
     if (!HookTaskbarDllSymbols()) {
         Wh_Log(L"Better Media Player: Failed to hook taskbar.dll symbols");
         return FALSE;
@@ -6417,7 +7125,6 @@ BOOL Wh_ModInit() {
         }
     }
 
-    g_workerWakeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     return TRUE;
 }
 
@@ -6430,18 +7137,9 @@ void Wh_ModAfterInit() {
         }
     }
 
-    g_winEventFg = SetWinEventHook(
-        EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr,
-        WinEventMonitorProc, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
-    g_winEventLoc = SetWinEventHook(
-        EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, nullptr,
-        WinEventMonitorProc, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
-    g_winEventName = SetWinEventHook(
-        EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE, nullptr,
-        WinEventMonitorProc, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
-
-    g_workerThread = std::thread(CoordinatorThreadMain);
-    StartBrowserBridgeServer();
+    // The media backend (coordinator, WinEvent thread, browser bridge) starts
+    // from EnsureTaskbarUiCreated, i.e. only in the process that actually owns
+    // a taskbar.
     ApplyToAllTaskbars();
 }
 
@@ -6449,36 +7147,57 @@ void Wh_ModBeforeUninit() {
     Wh_Log(L"Better Media Player: Wh_ModBeforeUninit");
     g_unloading.store(true, std::memory_order_release);
 
-    if (g_winEventFg) {
-        UnhookWinEvent(g_winEventFg);
-        g_winEventFg = nullptr;
-    }
-    if (g_winEventLoc) {
-        UnhookWinEvent(g_winEventLoc);
-        g_winEventLoc = nullptr;
-    }
-    if (g_winEventName) {
-        UnhookWinEvent(g_winEventName);
-        g_winEventName = nullptr;
-    }
-
-    WakeCoordinator();
-    if (g_workerThread.joinable()) g_workerThread.join();
-    if (g_workerWakeEvent) {
-        CloseHandle(g_workerWakeEvent);
-        g_workerWakeEvent = nullptr;
-    }
-
-    StopBrowserBridgeServer();
-    ClearAllDispatchTargets();
+    // Stop the threads first (the WinEvent thread removes its own hooks), then
+    // take the widgets off every taskbar while the function hooks still exist.
+    StopBackend();
     ApplyToAllTaskbars();
+}
+
+void Wh_ModUninit() {
+    Wh_Log(L"Better Media Player: Wh_ModUninit");
+
+    // Background tasks hold their own module reference, so they are safe even
+    // if they outlive this wait; SMTC callbacks do not, so they are waited for.
+    const ULONGLONG deadline = GetTickCount64() + 6000;
+    while ((g_backgroundTasks.load(std::memory_order_acquire) > 0 ||
+            g_callbacksInFlight.load(std::memory_order_acquire) > 0) &&
+           GetTickCount64() < deadline) {
+        Sleep(15);
+    }
+    const bool tasksPending =
+        g_backgroundTasks.load(std::memory_order_acquire) > 0;
+    const bool callbacksPending =
+        g_callbacksInFlight.load(std::memory_order_acquire) > 0;
+
+    // Nothing enqueues anymore; flush what is already queued on the taskbar
+    // threads, then drop the dispatcher references.
+    const bool drained = DrainTaskbarDispatchers();
+    ClearAllDispatchTargets();
+
+    if (callbacksPending || !drained) {
+        Wh_Log(L"Better Media Player: Unload not quiescent (callbacks=%d "
+               L"drained=%d), keeping the module loaded",
+               callbacksPending ? 1 : 0, drained ? 1 : 0);
+        PinThisModule();
+        return;
+    }
+    if (tasksPending || g_unloadIncomplete.load(std::memory_order_acquire)) {
+        // Some thread is still finishing: leave the handles it may use open.
+        Wh_Log(L"Better Media Player: Background work still finishing");
+        return;
+    }
+
+    CloseHttpSessions();
+    CloseHandle(g_workerWakeEvent);
+    g_workerWakeEvent = nullptr;
+    CloseHandle(g_stopEvent);
+    g_stopEvent = nullptr;
 }
 
 void Wh_ModSettingsChanged() {
     Wh_Log(L"Better Media Player: Wh_ModSettingsChanged");
     LoadSettings();
-    StopBrowserBridgeServer();
-    StartBrowserBridgeServer();
+    SyncBrowserBridgeWithSettings();
 
     {
         std::lock_guard<std::mutex> lock(g_stateMutex);

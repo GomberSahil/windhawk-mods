@@ -24,6 +24,7 @@ A lightweight, event-driven Windows 11 taskbar media player and synced lyrics ba
 - **Synced Lyrics (YouTube Music & Local Files)**:
   - Smart YouTube Music title/channel normalization with **LRCLIB** synced LRC lookup and in-memory caching.
   - Automatic local `.lrc` / `.srt` sidecar file loading for local VLC / MPC-HC media files.
+  - Hindi and Punjabi lyrics in English letters (Hinglish): a romanized version when there is one, else converted automatically.
   - Optional YouTube Music companion userscript (`ytm-bridge.user.js`) over `127.0.0.1` for live **Up Next Queue** and YouTube Music's own lyrics when available.
 - **Clickable & Draggable Lyrics**:
   - **Drag right** on the taskbar lyrics bar to step to the **previous line** and seek the song there; **drag left** to step to the **next line**.
@@ -117,7 +118,9 @@ A lightweight, event-driven Windows 11 taskbar media player and synced lyrics ba
   $name: Preferred lyrics script
   $description: >-
     For songs in Hindi, Punjabi and other languages with their own script.
-    The other script is used when the preferred one is not available.
+    Hindi and Punjabi lyrics that nobody wrote in English letters are converted
+    automatically; the original stays available in the lyrics popup. For other
+    languages the other script is used when the preferred one is not available.
   $options:
   - romanized: English letters (Hinglish / romanized)
   - original: Original script
@@ -909,6 +912,7 @@ struct LyricsCandidate {
     int titleScore = 0;  // TitleMatchScore()
     std::wstring source;
     std::vector<LyricLine> lines;
+    bool converted = false;  // Hindi / Punjabi script in English letters
 };
 
 struct QueueItem {
@@ -985,6 +989,7 @@ struct MediaState {
     std::vector<LyricLine> lyrics;
     int activeLyricCandidateIdx = -1;
     bool lyricsPicked = false;  // Chosen by hand in the popup
+    bool bridgeLyricsConverted = false;
     std::vector<LyricsCandidate> lyricCandidates;
 
     std::wstring queueSource;
@@ -2000,6 +2005,405 @@ struct LyricQuery {
     double durationSec = 0.0;
 };
 
+// ============================================================================
+// Hindi / Punjabi lyrics in English letters
+// ============================================================================
+
+// Devanagari and Gurmukhi have the same layout, so both are handled by the
+// offset of a character in its block. The spelling follows the usual Hinglish
+// (tera, main, nahi, jaaun), not a scientific transliteration.
+bool IsIndicChar(wchar_t c) {
+    return (c >= 0x0900 && c <= 0x097F && c != 0x0964 && c != 0x0965) ||
+           (c >= 0x0A00 && c <= 0x0A7F);
+}
+
+// Words with a customary spelling that the rules below don't produce. The keys
+// have no nukta dots, and a bindi in place of a chandrabindu.
+std::wstring_view CustomaryRomanWord(std::wstring const& key) {
+    static constexpr std::wstring_view kList =
+        L"हम hum हमको humko हमने humne हमसे humse हमें humein हमसफर humsafar "
+        L"हमनवा humnava हमदम humdam तो toh वो woh वह woh ये ye कि ki नहीं nahi "
+        L"कहीं kahin यहीं yahin वहीं wahin हूं hoon यूं yun क्यूं kyun मां maa "
+        L"समां samaa ऐ ae ए ae हाय haaye कुछ kuch बाहें baahein बांहें baahein "
+        L"सिंह singh चांदनी chaandni बेवफा bewafa बेवफाई bewafaai बेवजह bewajah "
+        L"बेसबर besabar जीवन jeevan जन्म janam महल mahal बहस bahas "
+        L"केसरिया kesariya मुहब्बत mohabbat भाई bhai प्रिय priya उम्र umar "
+        L"फिक्र fikar गुस्सा gussa खुदा khuda हृदय hriday रब्ब rabb सुबह subah "
+        L"इंतजार intezaar इन्तजार intezaar बेइंतहा beintehaa मेहरबान meherbaan "
+        L"मेहरबानी meherbaani एहसास ehsaas एहसान ehsaan तन्हा tanha "
+        L"तन्हाई tanhaai बगैर baghair इश्क ishq आशिक aashiq आशिकी aashiqui "
+        L"आशिकों aashiqon वक्त waqt हक haq जिंदगी zindagi जिन्दगी zindagi "
+        L"जिंदा zinda जिंदगानी zindagaani बंदगी bandagi जरा zara जरूर zaroor "
+        L"जरूरी zaroori जरूरत zaroorat जमाना zamaana जमाने zamaane जमीन zameen "
+        L"जमीं zameen नजर nazar नजरें nazrein नजरों nazron नजारा nazaara "
+        L"नजारे nazaare नजदीक nazdeek नजदीकियां nazdeekiyaan हजार hazaar "
+        L"हजारों hazaaron आवाज aawaaz आवाजें aawaazein अंदाज andaaz मंजिल manzil "
+        L"मंजिलें manzilein मजा maza मजे maze रोज roz बाजी baazi आजाद aazaad "
+        L"इजाजत ijaazat इज्जत izzat जख्म zakhm जहर zeher जिद zid जिक्र zikr "
+        L"जुल्फ zulf जुल्फें zulfein जुल्फों zulfon जुबां zubaan जुबान zubaan "
+        L"जालिम zaalim जालिमा zaalima गजब ghazab गजल ghazal गलत galat "
+        L"गम gham गमों ghamon दर्जी darzi कागज kaagaz दरवाजा darwaaza "
+        L"दरवाजे darwaaze फिर phir फिरे phire सफर safar वफा wafa सिर्फ sirf "
+        L"फना fanaa फिदा fida फिजा fiza फिजाओं fizaaon काफी kaafi काफिला kaafila "
+        L"काफिर kaafir दफा dafa खफा khafa तूफान toofaan तूफां toofaan "
+        L"फरिश्ता farishta फरिश्ते farishte फासला faasla फासले faasle फैसला faisla "
+        L"फैसले faisle हफ्ता hafta रफ्तार raftaar तारीफ taareef तारीफें taareefein "
+        L"शराफत sharaafat नफरत nafrat लिफाफा lifaafa फुर्सत fursat "
+        L"फुरसत fursat फोन phone फकीर faqeer फितूर fitoor साफ saaf माफ maaf "
+        L"माफी maafi मुसाफिर musaafir तकलीफ takleef शरीफ shareef अफसाना afsaana "
+        L"अफसाने afsaane अफसोस afsos मुनाफा munaafa महफिल mehfil बेबी baby "
+        L"लव love ਬੇਬੀ baby ਲਵ love ਫੋਨ phone ਸੂਟ suit ਸੂਟਾਂ suitaan ਯੋ yo "
+        L"ਮੋਬਾਈਲ mobile ਫੋਟੋ photo ਬਾਰਡਰ border ਬ੍ਰਾਂਡ brand ਡਾਲਰ dollar ਕਾਰ car "
+        L"ਕਾਰਾਂ kaaraan ਗੈਂਗ gang ਗਨ gun ਬੁਲੇਟ bullet फर्क farq फिलहाल filhaal "
+        L"घुंघरू ghungroo यकीं yaqeen लम्हें lamhe ਚ ch ਐਨਾ enna ਐਨੀ enni ਐਨੇ enne "
+        L"ਮੂੰਹ munh ਘੁੰਗਰੂ ghungroo ਫਿਲਹਾਲ filhaal ਯਕੀਨ yaqeen ਐ ae ਐਂ ae ਏ ae "
+        L"ਏਂ ae ਓ oh ਪਾ paa ਲਾ laa ਮਾਂ maa ਨਾਂ naa ਬਿਨਾਂ bina ਗਿਆ gaya ਗਿਆਂ gayaan "
+        L"ਕਿਉਂ kyun ਕਿਓਂ kyon ਨਈਂ nahi ਨਹੀਓਂ nahiyon ਨ੍ਹੀਂ nahi ਇਹਨਾਂ ehna ਉਹਨਾਂ ohna "
+        L"ਓਹਨਾਂ ohna ਜਿਹਨਾਂ jehna ਜੀਹਨਾਂ jeehna ਇਨ੍ਹਾਂ inha ਉਨ੍ਹਾਂ unha ਜਿਨ੍ਹਾਂ jinha "
+        L"ਤਰ੍ਹਾਂ tarah ਤਰਾਂ tarah ਕੱਲ੍ਹ kal ਕੱਲ kal ਚੱਲ chal ਸੱਕ shakk ਇਸਕ ishq "
+        L"ਇਸਕੇ ishqe ਵਕਤ waqt ਹਕ haq ਹੱਕ haq ਵਾਲਾ waala ਵਾਲੀ waali ਵਾਲੇ waale "
+        L"ਵਾਲਿਆ waaleya ਵਾਲਿਆਂ waaleyan ਵਾਲੀਆਂ waaliyan ਵਾਲੀਏ waaliye ਸਿੰਘ singh "
+        L"ਸਾਂਭ saambh ਸਾਂਭੀ saambhi ਦੋਸਾਂਝ dosanjh ਦੋਸਾਂਝਾ dosanjha ਦੋਸਾਂਝਾਂ dosanjhan "
+        L"ਚੰਡੀਗਡ੍ਹ chandigarh ਅੰਮ੍ਰਿਤਸਰ amritsar ਪਟਿਆਲਾ patiala ਪਟਿਆਲੇ patiale "
+        L"ਜਿੰਦਗੀ zindagi ਜਰਾ zara ਨਜਰ nazar ਨਜਰਾਂ nazraan ਅੰਦਾਜ andaaz "
+        L"ਅਵਾਜ awaaz ਆਵਾਜ aawaaz ਰੋਜ roz ਹਜਾਰ hazaar ਜਮਾਨਾ zamaana "
+        L"ਜਮਾਨੇ zamaane ਇੱਜਤ izzat ਕਾਫੀ kaafi ਫਰਕ farak ਫਸਲ fasal "
+        L"ਫਸਲਾਂ faslaan ਫਿਕਰ fikar ਫਿਕਰਾਂ fikraan ਫੈਨ fan ਫੈਸਲਾ faisla "
+        L"ਫੈਸਲੇ faisle ਫੋਕੀ fokki ਫੁੱਲ phull ਸਾਫ saaf ਸਿਰਫ sirf ਸਫਰ safar "
+        L"ਵਫਾ wafa ਬੇਵਫਾ bewafa ਤਰੀਫ tareef ਤਾਰੀਫ taareef ਨਫਰਤ nafrat "
+        L"ਤੂਫਾਨ toofaan ਮਾਫ maaf ਅਫਸੋਸ afsos ਮਹਿਫਲ mehfil ਵਾਹਿਗੁਰੂ waheguru ";
+    static const auto kWords = [] {
+        std::unordered_map<std::wstring_view, std::wstring_view> words;
+        for (size_t pos = 0; pos < kList.size();) {
+            const size_t mid = kList.find(L' ', pos);
+            const size_t end = kList.find(L' ', mid + 1);
+            words[kList.substr(pos, mid - pos)] =
+                kList.substr(mid + 1, end - mid - 1);
+            pos = end + 1;
+        }
+        return words;
+    }();
+    auto it = kWords.find(key);
+    return it == kWords.end() ? std::wstring_view{} : it->second;
+}
+
+std::wstring RomanizeIndicWord(std::wstring_view word) {
+    // One consonant with its vowel, or a vowel of its own (letter == 0).
+    struct Unit {
+        int letter = 0;
+        bool dot = false;        // Nukta
+        bool breathy = false;    // Gurmukhi h written below it
+        bool doubled = false;    // Addak before it
+        wchar_t vowel = L'a';    // a A i I u U e E(ai) o O(au) R(ri), 0: none
+        bool written = false;    // The vowel is written, not implied
+        bool nasal = false;
+    };
+    const bool gurmukhi = word.front() >= 0x0A00;
+    std::vector<Unit> units;
+    std::wstring key;
+    bool addak = false, tippi = false;
+    for (wchar_t c : word) {
+        if (c == 0x200C || c == 0x200D) continue;
+        int o = c & 0x7F;
+        if (o != 0x3C) key.push_back(!gurmukhi && o == 0x01 ? L'\x0902' : c);
+        if (c == 0x0A33 || c == 0x0A36) {  // Dotted l and s
+            key.back() = c == 0x0A33 ? L'\x0A32' : L'\x0A38';
+        }
+        static constexpr wchar_t kVowels[] = L"aAiIuUR\0eeeEoooO";  // 05..14
+        static constexpr wchar_t kSigns[] = L"AiIuURReeeEoooO";     // 3E..4C
+        // Letters that already contain the dot.
+        static constexpr int kDotted[] = {0x15, 0x16, 0x17, 0x1C,
+                                          0x21, 0x22, 0x2B, 0x2F};
+        if (o >= 0x05 && o <= 0x14) {
+            Unit u;
+            u.vowel = kVowels[o - 0x05];
+            u.written = true;
+            if (u.vowel) units.push_back(u);
+        } else if (o == 0x72 || o == 0x73) {  // Gurmukhi vowel carriers
+            Unit u;
+            u.vowel = o == 0x72 ? L'i' : L'u';
+            u.written = true;
+            units.push_back(u);
+        } else if ((o >= 0x15 && o <= 0x39) || (o >= 0x58 && o <= 0x5F)) {
+            Unit u;
+            u.letter = o >= 0x58 ? kDotted[o - 0x58] : o;
+            u.dot = o >= 0x58;
+            u.doubled = std::exchange(addak, false);
+            if (gurmukhi && !units.empty()) {
+                Unit& prev = units.back();
+                if (u.letter == 0x39 && prev.letter && !prev.vowel) {
+                    prev.breathy = true;
+                    prev.vowel = L'a';
+                    continue;
+                }
+                if (tippi && (u.letter == 0x28 || u.letter == 0x2E)) {
+                    prev.nasal = false;  // chann, kamm
+                    u.doubled = true;
+                }
+            }
+            tippi = false;
+            units.push_back(u);
+            if (o >= 0x58) {  // The key has the plain letter.
+                key.back() = (wchar_t)((c & ~0x7F) | u.letter);
+            }
+        } else if (o == 0x71 && gurmukhi) {
+            addak = true;
+        } else if (units.empty()) {
+            continue;
+        } else if (o == 0x3C) {
+            units.back().dot = true;
+        } else if (o >= 0x3E && o <= 0x4C) {
+            units.back().vowel = kSigns[o - 0x3E];
+            units.back().written = true;
+        } else if (o == 0x4D) {
+            units.back().vowel = 0;
+        } else if (o == 0x01 || o == 0x02 || (o == 0x70 && gurmukhi)) {
+            units.back().nasal = true;
+            tippi = o == 0x70;
+        }
+    }
+    if (units.empty()) return {};
+    if (auto known = CustomaryRomanWord(key); !known.empty()) {
+        return std::wstring(known);
+    }
+
+    // The implied "a" is silent at the end of a word, and between two spoken
+    // syllables (karana -> karna). Decided from the end, as each one depends on
+    // the next.
+    const int count = (int)units.size();
+    auto silenceable = [&](int i) {
+        return units[i].letter && units[i].vowel == L'a' && !units[i].written &&
+               !units[i].nasal;
+    };
+    if (Unit const& last = units[count - 1]; count > 1 && silenceable(count - 1)) {
+        const bool cluster = units[count - 2].vowel == 0;
+        const bool sanskrit =
+            cluster && !gurmukhi &&
+            (last.letter == 0x2F || last.letter == 0x35 ||
+             (last.letter == 0x30 && (units[count - 2].letter == 0x24 ||
+                                      units[count - 2].letter == 0x26)));
+        if (!sanskrit) units[count - 1].vowel = 0;
+    }
+    for (int i = count - 2; i > 0; i--) {
+        Unit const& prev = units[i - 1];
+        Unit const& next = units[i + 1];
+        // After a nasal it is spoken (zindagi), except in mangdi and kambda.
+        if (!silenceable(i) || prev.vowel == 0 || !next.letter ||
+            next.vowel == 0 || next.doubled ||
+            (prev.nasal && units[i].letter != 0x17 && units[i].letter != 0x2C)) {
+            continue;
+        }
+        // Plurals keep it: aadat-ein, dhadkan-on, mohabbat-aan.
+        if (i == count - 2 && next.nasal &&
+            (next.vowel == L'e' || next.vowel == L'o' ||
+             (gurmukhi && next.vowel == L'A')) &&
+            (count >= 4 || next.letter == 0x24)) {
+            continue;
+        }
+        // The prefix "be" (without) stays apart: be-khabar.
+        if (i == 1 && prev.letter == 0x2C && prev.vowel == L'e' && count >= 4) {
+            continue;
+        }
+        units[i].vowel = 0;
+    }
+
+    // leher, behen, reham
+    const int lastLetter = units[count - 1].letter;
+    const bool eheWord = !gurmukhi && count == 3 && units[0].vowel == L'a' &&
+                         !units[0].written && !units[0].nasal &&
+                         units[1].letter == 0x39 && silenceable(1) &&
+                         units[2].vowel == 0 &&
+                         (lastLetter == 0x30 || lastLetter == 0x15 ||
+                          lastLetter == 0x28 || lastLetter == 0x2E);
+
+    static constexpr const wchar_t* kLetters[] = {
+        L"k",  L"kh", L"g",  L"gh", L"n",  L"ch", L"chh", L"j",  L"jh", L"n",
+        L"t",  L"th", L"d",  L"dh", L"n",  L"t",  L"th",  L"d",  L"dh", L"n",
+        L"n",  L"p",  L"ph", L"b",  L"bh", L"m",  L"y",   L"r",  L"r",  L"l",
+        L"l",  L"l",  L"v",  L"sh", L"sh", L"s",  L"h"};
+    std::wstring out;
+    int vowels = 0;
+    for (auto const& u : units) vowels += u.vowel != 0;
+    for (int i = 0; i < count; i++) {
+        Unit const& u = units[i];
+        const Unit* prev = i > 0 ? &units[i - 1] : nullptr;
+        const Unit* next = i + 1 < count ? &units[i + 1] : nullptr;
+        const bool final = !next;
+        const bool beforeVowel = next && !next->letter;
+
+        if (u.letter) {
+            std::wstring s = kLetters[u.letter - 0x15];
+            if (u.dot) {
+                if (u.letter == 0x15) s = L"q";
+                if (u.letter == 0x17) s = L"gh";
+                if (u.letter == 0x1C) s = L"z";
+                if (u.letter == 0x2B) s = L"f";
+                if (u.letter == 0x38) s = L"sh";
+            }
+            if (u.letter == 0x35 && !gurmukhi &&
+                (u.vowel == L'a' || u.vowel == L'A' || u.vowel == L'o' ||
+                 (prev && prev->vowel == 0 && u.vowel))) {
+                s = L"w";
+            }
+            const bool afterCh = prev && prev->letter == 0x1A && !prev->vowel;
+            if (u.letter == 0x1E && prev && prev->letter == 0x1C &&
+                !prev->vowel) {
+                out.back() = L'g';  // gyaan
+                s = L"y";
+            } else if (afterCh && (u.letter == 0x1A || u.letter == 0x1B)) {
+                out.erase(out.size() - 2);  // accha, achha
+                s = u.letter == 0x1A ? L"cch" : L"chh";
+            }
+            if (u.breathy && s.back() != L'h') s += L'h';  // padh
+            if (u.doubled) {
+                const bool aspirated = s.size() > 1;
+                const bool beforeLetter =
+                    u.vowel == 0 && next && next->letter != 0x30;
+                if (!beforeLetter && !(final && aspirated && !u.vowel) &&
+                    u.letter != 0x1B) {
+                    s.insert(s.begin(), s[0]);
+                }
+            }
+            out += s;
+        }
+
+        // ih, uh and ah sound like eh, oh and eh: reh, eh, oh, pehla.
+        const bool beforeH = next && next->letter == 0x39;
+        const bool closedH =
+            beforeH && (next->vowel == 0 ||
+                        (gurmukhi && next->vowel == L'i' && !beforeVowel));
+        const bool afterEh = gurmukhi && u.letter == 0x39 && i == 1 &&
+                             u.vowel == L'i' && prev->vowel == L'a';
+        const wchar_t before = prev && !u.letter ? prev->vowel : 0;
+        std::wstring v;
+        switch (u.vowel) {
+            case L'a':
+                if (!u.letter && before) break;  // subhaa
+                v = (i == 0 && (closedH || eheWord)) ||
+                            (i == 1 && eheWord && lastLetter != 0x2E)
+                        ? L"e"
+                        : L"a";
+                break;
+            case L'A':
+                if (before == L'i' || before == L'I') {
+                    v = final ? (u.nasal ? L"yan" : L"ya") : L"yaa";
+                    if (final && u.nasal) {
+                        out += v;
+                        continue;
+                    }
+                } else if (before && before != L'a' && before != L'u' &&
+                           before != L'U') {
+                    v = final ? L"ya" : L"yaa";
+                } else {
+                    v = final && !u.nasal && (u.letter || before) ? L"a" : L"aa";
+                }
+                break;
+            case L'i':
+                if (afterEh) {
+                    // shehar, but keh and kehnda
+                    if (i == count - 2 && !next->vowel && !u.nasal) v = L"a";
+                    break;
+                }
+                if (next && !next->letter && next->vowel == L'A') {
+                    // aa-i-aa: aaya. l-i-aa: leya. p-i-aa-r: pyaar.
+                    if (before || i + 2 < count) break;
+                    v = gurmukhi ? L"e" : L"i";
+                } else {
+                    v = gurmukhi && beforeH ? L"e" : L"i";
+                }
+                break;
+            case L'I':
+                if (before == L'a' || (before == L'A' && final)) v = L"y";
+                v += final || beforeVowel || before ? L"i" : L"ee";
+                if (final) {
+                    out += v;  // nahi, kari: not nasal
+                    continue;
+                }
+                break;
+            case L'u':
+                v = gurmukhi && beforeH && !next->written && !next->nasal ? L"o"
+                                                                          : L"u";
+                break;
+            case L'U':
+                if (final && gurmukhi) {
+                    out += L"u";  // mainu
+                    continue;
+                }
+                v = (final && !u.nasal) || before || beforeVowel ||
+                            (gurmukhi && i > 0 && i == count - 2 &&
+                             next->letter == 0x17)  // milugi
+                        ? L"u"
+                        : L"oo";
+                break;
+            case L'e':
+                if (before && before != L'u' && before != L'U') v = L"y";
+                v += final && u.nasal ? L"ei" : L"e";
+                break;
+            case L'E': v = L"ai"; break;
+            case L'o':
+                if (before == L'i' || before == L'I') v = L"y";
+                v += L"o";
+                break;
+            case L'O': v = L"au"; break;
+            case L'R': v = L"ri"; break;
+        }
+        out += v;
+        if (u.nasal) {
+            // sambhal, but saanp
+            const bool labial =
+                next && next->letter >= 0x2A && next->letter <= 0x2E &&
+                (u.vowel == L'a' || u.vowel == L'i' || u.vowel == L'u');
+            out += labial ? L"m" : L"n";
+        }
+    }
+    return out;
+}
+
+// Whether a text has Hindi or Punjabi script that can be converted.
+bool HasIndicScript(std::vector<LyricLine> const& lines) {
+    for (auto const& line : lines) {
+        for (wchar_t c : line.text) {
+            if (IsIndicChar(c)) return true;
+        }
+    }
+    return false;
+}
+
+std::wstring RomanizeIndicText(std::wstring_view text) {
+    std::wstring out;
+    bool startsLine = true;
+    for (size_t i = 0; i < text.size();) {
+        const wchar_t c = text[i];
+        const int o = c & 0x7F;
+        if (c == 0x0964 || c == 0x0965) {  // Full stop
+            out.push_back(L'.');
+            i++;
+        } else if (!IsIndicChar(c)) {
+            if (std::iswalnum(c)) startsLine = false;
+            if (c != 0x200C && c != 0x200D) out.push_back(c);
+            i++;
+        } else if (o >= 0x66 && o <= 0x6F) {  // Digit
+            out.push_back((wchar_t)(L'0' + o - 0x66));
+            startsLine = false;
+            i++;
+        } else {
+            size_t end = i;
+            while (end < text.size() &&
+                   ((IsIndicChar(text[end]) && (text[end] & ~0x7F) == (c & ~0x7F) &&
+                     !((text[end] & 0x7F) >= 0x66 && (text[end] & 0x7F) <= 0x6F)) ||
+                    text[end] == 0x200C || text[end] == 0x200D)) {
+                end++;
+            }
+            std::wstring word = RomanizeIndicWord(text.substr(i, end - i));
+            if (startsLine && !word.empty()) word[0] = std::towupper(word[0]);
+            startsLine = startsLine && word.empty();
+            out += word;
+            i = end;
+        }
+    }
+    return out;
+}
+
 // Share of letters that are not Latin (Devanagari, Gurmukhi, Urdu, Hangul...).
 double NonLatinShare(std::vector<LyricLine> const& lines) {
     size_t latin = 0, other = 0;
@@ -2462,6 +2866,29 @@ bool AlignTiming(LyricsCandidate& c, LyricsCandidate const& ref) {
     return true;
 }
 
+void ConvertToEnglishLetters(std::vector<LyricLine>& lines) {
+    for (auto& line : lines) line.text = RomanizeIndicText(line.text);
+}
+
+// Puts a copy in English letters before the best version in Hindi or Punjabi
+// script. A romanized version by a person, ranked higher, stays first.
+void AddConvertedLyrics(CachedLyrics& res) {
+    auto original = std::find_if(
+        res.candidates.begin(), res.candidates.end(),
+        [](LyricsCandidate const& c) { return HasIndicScript(c.lines); });
+    if (original == res.candidates.end()) return;
+    LyricsCandidate copy = *original;
+    copy.converted = true;
+    ConvertToEnglishLetters(copy.lines);
+    const int idx = (int)(original - res.candidates.begin());
+    if (res.selectedIdx == idx) {
+        res.lines = copy.lines;
+    } else if (res.selectedIdx > idx) {
+        res.selectedIdx++;
+    }
+    res.candidates.insert(original, std::move(copy));
+}
+
 CachedLyrics FinalizeLyricsCandidates(std::vector<LyricsCandidate> pool,
                                       double durationSec,
                                       bool preferRomanized) {
@@ -2541,6 +2968,7 @@ CachedLyrics FinalizeLyricsCandidates(std::vector<LyricsCandidate> pool,
         res.source = res.candidates[0].source;
         res.lines = res.candidates[0].lines;
     }
+    if (preferRomanized) AddConvertedLyrics(res);
     return res;
 }
 
@@ -2604,13 +3032,13 @@ CachedLyrics LookupLyricsOnline(std::wstring const& title,
 // Whether lyrics read from the YouTube Music page are shown instead of the ones
 // that were looked up: not over synced lines, nor over a romanized version.
 bool BridgeLyricsWin(bool bridgeSynced,
-                     std::vector<LyricLine> const& bridge,
+                     bool bridgeNative,
                      bool foundSynced,
                      std::vector<LyricLine> const& found,
                      bool preferRomanized) {
     if (found.empty()) return true;
     if (foundSynced) return false;
-    return bridgeSynced || !preferRomanized || !IsNativeScript(bridge) ||
+    return bridgeSynced || !preferRomanized || !bridgeNative ||
            IsNativeScript(found);
 }
 
@@ -2720,6 +3148,7 @@ void TriggerLyricsFetchAsync(std::wstring const& trackKey,
         if (!filePath.empty()) {
             if (auto local = TryLoadSidecarLyrics(filePath)) {
                 result = std::move(*local);
+                if (s.preferRomanizedLyrics) AddConvertedLyrics(result);
             }
         }
         bool anyRemoteOk = false;
@@ -2785,7 +3214,9 @@ void TriggerLyricsFetchAsync(std::wstring const& trackKey,
             g_mediaState.lyricsLoading = false;
             // The browser bridge may have supplied lyrics in the meantime.
             if (g_mediaState.lyricsSource != L"YouTube Music" ||
-                !BridgeLyricsWin(g_mediaState.lyricsSynced, g_mediaState.lyrics,
+                !BridgeLyricsWin(g_mediaState.lyricsSynced,
+                                 g_mediaState.bridgeLyricsConverted ||
+                                     IsNativeScript(g_mediaState.lyrics),
                                  result.synced, result.lines,
                                  s.preferRomanizedLyrics)) {
                 g_mediaState.lyricsSynced = result.synced;
@@ -3170,6 +3601,10 @@ void HandleBridgeHttpClient(SOCKET client, BridgeStopFlag const& stop) {
             // Merge queue & optional YTM lyrics into active state if matching.
             // The page reports every 2 seconds: only a change is an update.
             const Settings s = GetSettingsSnapshot();
+            const bool nativeLyrics = IsNativeScript(next.lyrics);
+            const bool convert =
+                s.preferRomanizedLyrics && HasIndicScript(next.lyrics);
+            if (convert) ConvertToEnglishLetters(next.lyrics);
             bool updated = false;
             {
                 std::lock_guard<std::mutex> lock(g_stateMutex);
@@ -3188,7 +3623,7 @@ void HandleBridgeHttpClient(SOCKET client, BridgeStopFlag const& stop) {
                     const bool shown =
                         g_mediaState.lyricsSource == L"YouTube Music";
                     if (shown ? g_mediaState.lyrics != next.lyrics
-                              : BridgeLyricsWin(next.lyricsSynced, next.lyrics,
+                              : BridgeLyricsWin(next.lyricsSynced, nativeLyrics,
                                                 g_mediaState.lyricsSynced,
                                                 g_mediaState.lyrics,
                                                 s.preferRomanizedLyrics)) {
@@ -3196,6 +3631,8 @@ void HandleBridgeHttpClient(SOCKET client, BridgeStopFlag const& stop) {
                         g_mediaState.lyricsSynced = next.lyricsSynced;
                         g_mediaState.lyricsSource = L"YouTube Music";
                         g_mediaState.lyrics = std::move(next.lyrics);
+                        g_mediaState.bridgeLyricsConverted =
+                            convert && nativeLyrics;
                         g_mediaState.activeLyricCandidateIdx = -1;
                         updated = true;
                     }
@@ -5949,6 +6386,7 @@ void RefreshPopupUi(TaskbarUiInstance& ui,
                     auto const& c = st.lyricCandidates[st.activeLyricCandidateIdx];
                     std::wstring lbl = std::to_wstring(st.activeLyricCandidateIdx + 1) +
                                        L"/" + std::to_wstring(total);
+                    if (c.converted) lbl += L" · converted";
                     if (!c.artistName.empty()) lbl += L" · " + c.artistName;
                     ui.popupSwitchLabel.Text(lbl);
                 } else if (!st.lyrics.empty()) {

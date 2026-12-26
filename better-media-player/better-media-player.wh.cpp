@@ -206,6 +206,7 @@ A lightweight, event-driven Windows 11 taskbar media player and synced lyrics ba
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -315,7 +316,6 @@ struct Settings {
 
 Settings g_settings;
 std::mutex g_settingsMutex;
-std::mutex g_hookMutex;
 
 std::atomic<bool> g_taskbarViewDllLoaded{false};
 std::atomic<bool> g_unloading{false};
@@ -341,6 +341,7 @@ Settings GetSettingsSnapshot() {
 
 HANDLE g_stopEvent = nullptr;        // Manual-reset, signaled while unloading.
 HANDLE g_workerWakeEvent = nullptr;  // Auto-reset, wakes the coordinator.
+std::atomic<int> g_modThreads{0};  // All threads, including the tasks below.
 std::atomic<int> g_backgroundTasks{0};
 std::atomic<int> g_callbacksInFlight{0};
 std::atomic<bool> g_unloadIncomplete{false};
@@ -413,6 +414,26 @@ struct CallbackInFlightScope {
     CallbackInFlightScope& operator=(CallbackInFlightScope const&) = delete;
 };
 
+// Live copies of all lambdas handed to Windows (event handlers, queued
+// dispatcher calls). Their code is in this DLL, so the DLL must stay mapped
+// until the last copy is destroyed.
+std::atomic<int> g_liveCallbacks{0};
+
+struct CallbackRef {
+    CallbackRef() { g_liveCallbacks.fetch_add(1, std::memory_order_acq_rel); }
+    CallbackRef(CallbackRef const&) : CallbackRef() {}
+    CallbackRef& operator=(CallbackRef const&) = default;
+    ~CallbackRef() { g_liveCallbacks.fetch_sub(1, std::memory_order_acq_rel); }
+};
+
+// Wraps a lambda that is given to Windows, so Wh_ModUninit can wait for it.
+template <typename F>
+auto Tracked(F fn) {
+    return [ref = CallbackRef{}, fn = std::move(fn)](auto&&... args) {
+        return fn(std::forward<decltype(args)>(args)...);
+    };
+}
+
 struct ModThreadStart {
     std::function<void()> fn;
     HMODULE module = nullptr;
@@ -429,6 +450,7 @@ DWORD WINAPI ModThreadProc(LPVOID param) {
     }
     start.reset();
     if (counted) g_backgroundTasks.fetch_sub(1, std::memory_order_acq_rel);
+    g_modThreads.fetch_sub(1, std::memory_order_acq_rel);
     if (module) FreeLibraryAndExitThread(module, 0);
     return 0;
 }
@@ -439,10 +461,12 @@ HANDLE StartModThread(std::function<void()> fn, bool counted) {
     start->fn = std::move(fn);
     start->module = AddRefThisModule();
     start->counted = counted;
+    g_modThreads.fetch_add(1, std::memory_order_acq_rel);
     if (counted) g_backgroundTasks.fetch_add(1, std::memory_order_acq_rel);
     HANDLE thread =
         CreateThread(nullptr, 0, ModThreadProc, start.get(), 0, nullptr);
     if (!thread) {
+        g_modThreads.fetch_sub(1, std::memory_order_acq_rel);
         if (counted) g_backgroundTasks.fetch_sub(1, std::memory_order_acq_rel);
         if (start->module) FreeLibrary(start->module);
         return nullptr;
@@ -495,6 +519,8 @@ auto WaitAsyncResult(Async const& op, DWORD timeoutMs) {
             op.Cancel();
         } catch (...) {
         }
+        // The app may still answer much later, through code in this DLL.
+        PinThisModule();
         throw winrt::hresult_error(HRESULT_FROM_WIN32(ERROR_TIMEOUT));
     }
     return op.GetResults();
@@ -871,6 +897,7 @@ enum class MediaSourceKind {
 struct LyricLine {
     double timeSec = -1.0;  // < 0 means unsynced plain line
     std::wstring text;
+    bool operator==(LyricLine const&) const = default;
 };
 
 struct LyricsCandidate {
@@ -891,6 +918,7 @@ struct QueueItem {
     std::wstring actionId;
     int index = -1;
     bool isCurrent = false;
+    bool operator==(QueueItem const&) const = default;
 };
 
 // Immutable, cheaply copyable byte buffer. MediaState snapshots are taken on
@@ -956,6 +984,7 @@ struct MediaState {
     std::wstring lyricsSource;
     std::vector<LyricLine> lyrics;
     int activeLyricCandidateIdx = -1;
+    bool lyricsPicked = false;  // Chosen by hand in the popup
     std::vector<LyricsCandidate> lyricCandidates;
 
     std::wstring queueSource;
@@ -972,6 +1001,21 @@ uint64_t g_nextThumbVersion = 1;
 MediaState GetMediaStateSnapshot() {
     std::lock_guard<std::mutex> lock(g_stateMutex);
     return g_mediaState;
+}
+
+size_t HashLyricsAndQueue(MediaState const& st) {
+    size_t hash = st.lyrics.size() * 31 + st.queue.size();
+    auto add = [&](size_t value) { hash = hash * 1099511628211ULL + value; };
+    for (auto const& line : st.lyrics) {
+        add(std::hash<double>{}(line.timeSec));
+        add(std::hash<std::wstring>{}(line.text));
+    }
+    for (auto const& item : st.queue) {
+        add(std::hash<std::wstring>{}(item.title));
+        add(std::hash<std::wstring>{}(item.artist));
+        add(((size_t)item.index << 1) | (size_t)item.isCurrent);
+    }
+    return hash;
 }
 
 double ComputeLivePositionSec(MediaState const& st) {
@@ -1088,12 +1132,12 @@ void NotifyAllTaskbars() {
         }
         bool queued = false;
         try {
-            queued = t.dq.TryEnqueue([pending]() {
+            queued = t.dq.TryEnqueue(Tracked([pending]() {
                 if (pending) pending->store(false, std::memory_order_release);
                 if (!g_unloading.load(std::memory_order_acquire)) {
                     RefreshUiOnCurrentThread();
                 }
-            });
+            }));
         } catch (...) {
         }
         if (!queued && pending) {
@@ -1128,7 +1172,7 @@ bool DrainTaskbarDispatchers() {
             // Low priority: runs after everything that was queued before it.
             queued = t.dq.TryEnqueue(
                 winrt::Windows::System::DispatcherQueuePriority::Low,
-                [done]() { SetEvent(done); });
+                Tracked([done]() { SetEvent(done); }));
         } catch (...) {
         }
         if (!queued) {
@@ -1493,18 +1537,25 @@ HttpResponse HttpGet(std::wstring_view host,
                             &statusSize, WINHTTP_NO_HEADER_INDEX);
         resp.statusCode = (int)statusCode;
 
-        DWORD avail = 0;
-        while (WinHttpQueryDataAvailable(hRequest, &avail) && avail > 0) {
-            std::string chunk(avail, '\0');
+        for (;;) {
+            DWORD avail = 0;
             DWORD read = 0;
-            if (WinHttpReadData(hRequest, chunk.data(), avail, &read) &&
-                read > 0) {
-                resp.body.append(chunk.data(), read);
-                // LRCLIB /api/search responses include large lyricsfile YAML blocks.
-                if (resp.body.size() > 6 * 1024 * 1024) break;
-            } else {
+            std::string chunk;
+            bool ok = WinHttpQueryDataAvailable(hRequest, &avail) != FALSE;
+            if (ok && avail == 0) break;
+            if (ok) {
+                chunk.resize(avail);
+                ok = WinHttpReadData(hRequest, chunk.data(), avail, &read) &&
+                     read > 0;
+            }
+            if (!ok) {
+                // Cut off in the middle: report a failed request.
+                resp.statusCode = 0;
                 break;
             }
+            resp.body.append(chunk.data(), read);
+            // LRCLIB /api/search responses include large lyricsfile YAML blocks.
+            if (resp.body.size() > 6 * 1024 * 1024) break;
         }
     } else if (host != L"127.0.0.1") {
         Wh_Log(L"Better Media Player: HTTP GET %s failed err=%lu",
@@ -1705,6 +1756,7 @@ struct CachedLyrics {
     std::vector<LyricLine> lines;
     int selectedIdx = -1;  // -1 = none/off
     std::vector<LyricsCandidate> candidates;
+    bool picked = false;  // Chosen by hand in the popup
 };
 
 std::mutex g_lyricsCacheMutex;
@@ -2141,15 +2193,17 @@ bool FetchLyricsFromLrclib(std::wstring const& cleanTitle,
     const double durationSec = lyricQuery.durationSec;
     bool anyHttpOk = false;
     auto request = [](std::string const& path) {
-        auto http = HttpGet(L"lrclib.net", INTERNET_DEFAULT_HTTPS_PORT,
-                            Utf8ToWide(path), true, 6000);
-        if (http.statusCode == 0 || http.statusCode == 429 ||
-            http.statusCode >= 500) {
-            Sleep(500);
-            http = HttpGet(L"lrclib.net", INTERNET_DEFAULT_HTTPS_PORT,
-                           Utf8ToWide(path), true, 6000);
+        for (int attempt = 0;; attempt++) {
+            auto http = HttpGet(L"lrclib.net", INTERNET_DEFAULT_HTTPS_PORT,
+                                Utf8ToWide(path), true, 6000);
+            // "Too many requests" needs a longer pause and may last a little.
+            const bool busy = http.statusCode == 429;
+            const bool failed = http.statusCode == 0 || http.statusCode >= 500;
+            if ((!busy && !failed) || attempt >= (busy ? 2 : 1) ||
+                WaitForStop(busy ? 1500 * (attempt + 1) : 500)) {
+                return http;
+            }
         }
-        return http;
     };
     auto collectObject = [&](JsonValue const& obj) {
         std::wstring tr = Utf8ToWide(obj.GetString("trackName"));
@@ -2369,6 +2423,45 @@ void FetchLyricsFromMusixmatch(std::wstring const& effectiveArtist,
     }
 }
 
+// Gives lyrics that were timed for another cut of the song (a video without
+// the intro of the audio version) the timing of `ref`, a version with the right
+// length. Only when most lines agree on one shift, so never for another song.
+bool AlignTiming(LyricsCandidate& c, LyricsCandidate const& ref) {
+    std::vector<double> shifts;
+    size_t own = 0, other = 0;
+    for (auto const& line : ref.lines) other += line.timeSec >= 0.0;
+    for (auto const& line : c.lines) {
+        if (line.timeSec < 0.0) continue;
+        own++;
+        for (auto const& refLine : ref.lines) {
+            double shift = refLine.timeSec - line.timeSec;
+            if (refLine.timeSec >= 0.0 && std::abs(shift) <= 60.0) {
+                shifts.push_back(shift);
+            }
+        }
+    }
+    const size_t lines = std::min(own, other);
+    if (lines < 12) return false;
+    std::sort(shifts.begin(), shifts.end());
+    size_t best = 0, bestFirst = 0;
+    for (size_t first = 0, last = 0; last < shifts.size(); last++) {
+        while (shifts[last] - shifts[first] > 0.6) first++;
+        if (last - first + 1 > best) {
+            best = last - first + 1;
+            bestFirst = first;
+        }
+    }
+    if ((double)best < 0.7 * (double)lines) return false;
+    const double shift = shifts[bestFirst + best / 2];
+    for (auto& line : c.lines) {
+        if (line.timeSec >= 0.0) {
+            line.timeSec = std::max(0.0, line.timeSec + shift);
+        }
+    }
+    c.durationSec = ref.durationSec;
+    return true;
+}
+
 CachedLyrics FinalizeLyricsCandidates(std::vector<LyricsCandidate> pool,
                                       double durationSec,
                                       bool preferRomanized) {
@@ -2383,6 +2476,22 @@ CachedLyrics FinalizeLyricsCandidates(std::vector<LyricsCandidate> pool,
     for (auto const& c : pool) {
         hasNative = hasNative || (IsConfidentMatch(c, durationSec) &&
                                   IsNativeScript(c.lines));
+    }
+    auto rightLength = [&](LyricsCandidate const& c) {
+        return durationSec > 15.0 && std::abs(c.durationSec - durationSec) <= 1.5;
+    };
+    for (auto& c : pool) {
+        if (!c.synced || !c.artistMatched || c.titleScore < 3 || rightLength(c)) {
+            continue;
+        }
+        const bool native = IsNativeScript(c.lines);
+        for (auto const& ref : pool) {
+            if (ref.synced && rightLength(ref) &&
+                IsConfidentMatch(ref, durationSec) &&
+                IsNativeScript(ref.lines) != native && AlignTiming(c, ref)) {
+                break;
+            }
+        }
     }
     std::vector<Ranked> ranked;
     for (auto& c : pool) {
@@ -2442,7 +2551,9 @@ CachedLyrics LookupLyricsOnline(std::wstring const& title,
                                 std::function<double()> currentDuration,
                                 Settings const& s,
                                 bool& anyRemoteOk) {
-    std::wstring cleanTitle = CoreTitle(CleanTitleForLookup(title));
+    // The core first: without its "(Official Video)" a title such as
+    // "Song (Official Video) Label | ..." would keep the label.
+    std::wstring cleanTitle = CleanTitleForLookup(CoreTitle(title));
     std::wstring cleanArtist = CleanArtistForLookup(artist);
     // "Artist: Title" / "Artist - Title" by that same artist.
     if (!cleanArtist.empty() && cleanTitle.size() > cleanArtist.size() + 2 &&
@@ -2490,6 +2601,19 @@ CachedLyrics LookupLyricsOnline(std::wstring const& title,
                                     s.preferRomanizedLyrics);
 }
 
+// Whether lyrics read from the YouTube Music page are shown instead of the ones
+// that were looked up: not over synced lines, nor over a romanized version.
+bool BridgeLyricsWin(bool bridgeSynced,
+                     std::vector<LyricLine> const& bridge,
+                     bool foundSynced,
+                     std::vector<LyricLine> const& found,
+                     bool preferRomanized) {
+    if (found.empty()) return true;
+    if (foundSynced) return false;
+    return bridgeSynced || !preferRomanized || !IsNativeScript(bridge) ||
+           IsNativeScript(found);
+}
+
 void SelectLyricsCandidate(int newIdx) {
     std::lock_guard<std::mutex> lock(g_stateMutex);
     int n = (int)g_mediaState.lyricCandidates.size();
@@ -2511,6 +2635,7 @@ void SelectLyricsCandidate(int newIdx) {
         g_mediaState.lyricsSource = L"Off";
         g_mediaState.lyrics.clear();
     }
+    g_mediaState.lyricsPicked = true;
     g_mediaState.version = ++g_nextVersion;
 
     CachedLyrics updated;
@@ -2520,16 +2645,40 @@ void SelectLyricsCandidate(int newIdx) {
     updated.lines = g_mediaState.lyrics;
     updated.selectedIdx = newIdx;
     updated.candidates = g_mediaState.lyricCandidates;
+    updated.picked = true;
     PutCachedLyrics(g_mediaState.trackKey, std::move(updated));
 }
 
+void ClearLyricsCache() {
+    std::lock_guard<std::mutex> lock(g_lyricsCacheMutex);
+    g_lyricsCache.clear();
+    g_lyricsCacheOrder.clear();
+}
+
 std::atomic<uint64_t> g_lyricsRequestSeq{0};
+// Changes with the lyrics settings: results looked up before are dropped.
+std::atomic<uint64_t> g_lyricsSettingsEpoch{0};
+
+struct LyricsRequest {
+    std::wstring trackKey;
+    std::wstring title;
+    std::wstring artist;
+    std::wstring filePath;
+    double durationSec = 0.0;
+};
+std::mutex g_lastLyricsRequestMutex;
+LyricsRequest g_lastLyricsRequest;
 
 void TriggerLyricsFetchAsync(std::wstring const& trackKey,
                             std::wstring const& title,
                             std::wstring const& artist,
                             std::wstring const& filePath,
                             double durationSec) {
+    {
+        std::lock_guard<std::mutex> lock(g_lastLyricsRequestMutex);
+        g_lastLyricsRequest = {trackKey, title, artist, filePath, durationSec};
+    }
+    const uint64_t epoch = g_lyricsSettingsEpoch.load();
     Settings s = GetSettingsSnapshot();
     if (!s.enableLyrics) return;
 
@@ -2542,6 +2691,7 @@ void TriggerLyricsFetchAsync(std::wstring const& trackKey,
             g_mediaState.lyrics = cached->lines;
             g_mediaState.activeLyricCandidateIdx = cached->selectedIdx;
             g_mediaState.lyricCandidates = cached->candidates;
+            g_mediaState.lyricsPicked = cached->picked;
             g_mediaState.version = ++g_nextVersion;
         }
         NotifyAllTaskbars();
@@ -2558,13 +2708,14 @@ void TriggerLyricsFetchAsync(std::wstring const& trackKey,
             g_mediaState.lyrics.clear();
             g_mediaState.activeLyricCandidateIdx = -1;
             g_mediaState.lyricCandidates.clear();
+            g_mediaState.lyricsPicked = false;
             g_mediaState.version = ++g_nextVersion;
         }
     }
     NotifyAllTaskbars();
 
-    bool started = RunBackgroundTask([seq, trackKey, title, artist, filePath,
-                                      durationSec, s]() {
+    bool started = RunBackgroundTask([seq, epoch, trackKey, title, artist,
+                                      filePath, durationSec, s]() {
         CachedLyrics result;
         if (!filePath.empty()) {
             if (auto local = TryLoadSidecarLyrics(filePath)) {
@@ -2575,10 +2726,7 @@ void TriggerLyricsFetchAsync(std::wstring const& trackKey,
         if (!result.found && !g_unloading.load()) {
             // The new title arrives before the new length, which would still be
             // the previous song's here. Also skips tracks passed over quickly.
-            for (int i = 0; i < 8; i++) {
-                Sleep(100);
-                if (g_unloading.load()) return;
-            }
+            if (WaitForStop(800)) return;
             double lookupDuration = durationSec;
             auto currentDuration = [&]() {
                 std::lock_guard<std::mutex> lock(g_stateMutex);
@@ -2587,19 +2735,40 @@ void TriggerLyricsFetchAsync(std::wstring const& trackKey,
                 }
                 return lookupDuration;
             };
-            {
-                std::lock_guard<std::mutex> lock(g_stateMutex);
-                if (g_mediaState.trackKey != trackKey) return;
+            // No service answered (offline, or just woken from sleep): try
+            // again a little later while the same track is playing.
+            const bool usesNetwork = s.lyricsOnlineLookup ||
+                                     s.enableNeteaseLyrics ||
+                                     !s.musixmatchToken.empty();
+            for (DWORD retryDelayMs : {15000, 60000, 0}) {
+                {
+                    std::lock_guard<std::mutex> lock(g_stateMutex);
+                    if (g_mediaState.trackKey != trackKey) return;
+                }
+                if (g_lyricsSettingsEpoch.load() != epoch) return;
+                result = LookupLyricsOnline(title, artist, currentDuration, s,
+                                            anyRemoteOk);
+                if (anyRemoteOk || result.found || !result.candidates.empty() ||
+                    !usesNetwork || !retryDelayMs) {
+                    break;
+                }
+                {
+                    std::lock_guard<std::mutex> lock(g_stateMutex);
+                    if (g_mediaState.trackKey == trackKey) {
+                        g_mediaState.lyricsLoading = false;
+                        g_mediaState.version = ++g_nextVersion;
+                    }
+                }
+                NotifyAllTaskbars();
+                if (WaitForStop(retryDelayMs)) return;
             }
-            result = LookupLyricsOnline(title, artist, currentDuration, s,
-                                        anyRemoteOk);
             Wh_Log(L"Better Media Player: Lyrics('%s' - '%s', dur=%.0f) remoteOk=%d cands=%zu pick=%d lines=%zu src='%s'",
                    title.c_str(), artist.c_str(), lookupDuration,
                    anyRemoteOk ? 1 : 0, result.candidates.size(),
                    result.selectedIdx, result.lines.size(),
                    result.source.c_str());
         }
-        if (g_unloading.load()) return;
+        if (g_unloading.load() || g_lyricsSettingsEpoch.load() != epoch) return;
 
         // Don't poison cache with an empty result when all HTTP calls failed.
         if (result.found || anyRemoteOk || !result.candidates.empty()) {
@@ -2613,19 +2782,18 @@ void TriggerLyricsFetchAsync(std::wstring const& trackKey,
         {
             std::lock_guard<std::mutex> lock(g_stateMutex);
             if (g_mediaState.trackKey != trackKey) return;
-            // Don't overwrite if BrowserBridge already supplied synced YTM lyrics!
-            if (g_mediaState.lyricsSource == L"YouTube Music" &&
-                ((g_mediaState.lyricsSynced && !result.synced) ||
-                 !result.found)) {
-                g_mediaState.lyricsLoading = false;
-            } else {
-                g_mediaState.lyricsLoading = false;
+            g_mediaState.lyricsLoading = false;
+            // The browser bridge may have supplied lyrics in the meantime.
+            if (g_mediaState.lyricsSource != L"YouTube Music" ||
+                !BridgeLyricsWin(g_mediaState.lyricsSynced, g_mediaState.lyrics,
+                                 result.synced, result.lines,
+                                 s.preferRomanizedLyrics)) {
                 g_mediaState.lyricsSynced = result.synced;
                 g_mediaState.lyricsSource = result.source;
                 g_mediaState.lyrics = std::move(result.lines);
                 g_mediaState.activeLyricCandidateIdx = result.selectedIdx;
-                g_mediaState.lyricCandidates = std::move(result.candidates);
             }
+            g_mediaState.lyricCandidates = std::move(result.candidates);
             g_mediaState.version = ++g_nextVersion;
         }
         NotifyAllTaskbars();
@@ -2639,6 +2807,28 @@ void TriggerLyricsFetchAsync(std::wstring const& trackKey,
             g_mediaState.version = ++g_nextVersion;
         }
     }
+}
+
+// Looks the current track up again, e.g. after the lyrics settings changed.
+void RefetchLyricsForCurrentTrack() {
+    g_lyricsSettingsEpoch.fetch_add(1);
+    ClearLyricsCache();
+    LyricsRequest last;
+    {
+        std::lock_guard<std::mutex> lock(g_lastLyricsRequestMutex);
+        last = g_lastLyricsRequest;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_stateMutex);
+        if (last.trackKey.empty() || g_mediaState.trackKey != last.trackKey) {
+            return;
+        }
+        if (g_mediaState.durationSec > 0.0) {
+            last.durationSec = g_mediaState.durationSec;
+        }
+    }
+    TriggerLyricsFetchAsync(last.trackKey, last.title, last.artist,
+                            last.filePath, last.durationSec);
 }
 
 // ============================================================================
@@ -2846,7 +3036,6 @@ struct BridgePayload {
     double durationSec = 0.0;
     bool isPlaying = false;
     std::vector<QueueItem> queue;
-    bool hasLyrics = false;
     bool lyricsSynced = false;
     std::vector<LyricLine> lyrics;
     std::wstring artworkUrl;
@@ -2861,6 +3050,13 @@ using BridgeStopFlag = std::shared_ptr<std::atomic<bool>>;
 HANDLE g_bridgeThread = nullptr;
 BridgeStopFlag g_bridgeStopFlag;
 int g_bridgeRunningPort = 0;
+
+// Whether the page plays the track that is shown, and not another player.
+bool IsSameTrackTitle(std::wstring const& shown, std::wstring const& page) {
+    if (shown.empty() || page.empty()) return false;
+    return IContainsWide(shown, page) || IContainsWide(page, shown) ||
+           TitleMatchScore(shown, page) > 0;
+}
 
 void EnqueueBrowserBridgeCommand(std::string jsonCmd) {
     std::lock_guard<std::mutex> lock(g_bridgeMutex);
@@ -2958,7 +3154,6 @@ void HandleBridgeHttpClient(SOCKET client, BridgeStopFlag const& stop) {
 
             if (auto* lyr = parsed->Get("lyrics");
                 lyr && lyr->type == JsonValue::Array && !lyr->arrVal.empty()) {
-                next.hasLyrics = true;
                 for (auto const& li : lyr->arrVal) {
                     LyricLine line;
                     line.timeSec = li.GetDouble("time", -1.0);
@@ -2972,28 +3167,36 @@ void HandleBridgeHttpClient(SOCKET client, BridgeStopFlag const& stop) {
                 std::lock_guard<std::mutex> lock(g_bridgeMutex);
                 g_bridgeData = next;
             }
-            // Merge queue & optional YTM lyrics into active state if matching
+            // Merge queue & optional YTM lyrics into active state if matching.
+            // The page reports every 2 seconds: only a change is an update.
+            const Settings s = GetSettingsSnapshot();
             bool updated = false;
             {
                 std::lock_guard<std::mutex> lock(g_stateMutex);
-                if (!next.queue.empty()) {
+                if (!next.queue.empty() &&
+                    IsSameTrackTitle(g_mediaState.title, next.title) &&
+                    (g_mediaState.queueSource != L"YouTube Music" ||
+                     g_mediaState.queue != next.queue)) {
                     g_mediaState.queueSource = L"YouTube Music";
                     g_mediaState.queue = std::move(next.queue);
                     updated = true;
                 }
-                if (next.hasLyrics && !next.lyrics.empty()) {
-                    bool match = !next.title.empty() &&
-                                 !g_mediaState.title.empty() &&
-                                 TitleMatchScore(g_mediaState.title,
-                                                 next.title) >= 2;
-                    // Never replaces a synced version that was found or picked.
-                    if (match && g_mediaState.lyricsSource != L"Off" &&
-                        (!g_mediaState.lyricsSynced ||
-                         g_mediaState.lyricsSource == L"YouTube Music")) {
+                if (s.enableLyrics && !next.lyrics.empty() &&
+                    !g_mediaState.lyricsPicked && !next.title.empty() &&
+                    !g_mediaState.title.empty() &&
+                    TitleMatchScore(g_mediaState.title, next.title) >= 2) {
+                    const bool shown =
+                        g_mediaState.lyricsSource == L"YouTube Music";
+                    if (shown ? g_mediaState.lyrics != next.lyrics
+                              : BridgeLyricsWin(next.lyricsSynced, next.lyrics,
+                                                g_mediaState.lyricsSynced,
+                                                g_mediaState.lyrics,
+                                                s.preferRomanizedLyrics)) {
                         g_mediaState.lyricsLoading = false;
                         g_mediaState.lyricsSynced = next.lyricsSynced;
                         g_mediaState.lyricsSource = L"YouTube Music";
                         g_mediaState.lyrics = std::move(next.lyrics);
+                        g_mediaState.activeLyricCandidateIdx = -1;
                         updated = true;
                     }
                 }
@@ -3006,12 +3209,9 @@ void HandleBridgeHttpClient(SOCKET client, BridgeStopFlag const& stop) {
                 std::wstring targetTrackKey;
                 {
                     std::lock_guard<std::mutex> lock(g_stateMutex);
-                    bool trackMatch =
-                        next.title.empty() ||
-                        IContainsWide(g_mediaState.title, next.title) ||
-                        IContainsWide(next.title, g_mediaState.title);
-                    if (trackMatch && (g_mediaState.thumbnailBytes.empty() ||
-                                       g_mediaState.thumbIsStale)) {
+                    if (IsSameTrackTitle(g_mediaState.title, next.title) &&
+                        (g_mediaState.thumbnailBytes.empty() ||
+                         g_mediaState.thumbIsStale)) {
                         shouldFetchArt = true;
                         targetTrackKey = g_mediaState.trackKey;
                     }
@@ -3902,6 +4102,8 @@ void UpdateFromSmtcSession(
     size_t storedThumbSize = 0;
     {
         std::lock_guard<std::mutex> lock(g_stateMutex);
+        const bool sameApp = g_mediaState.sourceAppId == appId;
+        const std::wstring prevTitle = g_mediaState.title;
         g_mediaState.source = MediaSourceKind::Smtc;
         g_mediaState.sourceAppId = appId;
         g_mediaState.sourceLabel = PathFindFileNameW(appId.c_str());
@@ -3929,11 +4131,14 @@ void UpdateFromSmtcSession(
             g_mediaState.queue.clear();
             g_mediaState.queueSource.clear();
 
-            // Merge BrowserBridge queue if fresh (< 8s) and browser-like app
+            // Merge BrowserBridge queue if fresh (< 8s) and about this track, or
+            // about the previous one of the same app: the page is a little late.
             std::lock_guard<std::mutex> bLock(g_bridgeMutex);
             if (g_bridgeData.active &&
                 GetTickCount64() - g_bridgeData.lastReceivedTick < 8000 &&
-                !g_bridgeData.queue.empty()) {
+                !g_bridgeData.queue.empty() &&
+                (IsSameTrackTitle(title, g_bridgeData.title) ||
+                 (sameApp && IsSameTrackTitle(prevTitle, g_bridgeData.title)))) {
                 g_mediaState.queueSource = L"YouTube Music";
                 g_mediaState.queue = g_bridgeData.queue;
             }
@@ -4013,23 +4218,23 @@ void AttachSmtcSession(
     winrt::event_token mediaProps{}, playback{}, timeline{};
     try {
         mediaProps = session.MediaPropertiesChanged(
-            [](Control::GlobalSystemMediaTransportControlsSession const& s,
+            Tracked([](Control::GlobalSystemMediaTransportControlsSession const& s,
                auto const&) {
                 CallbackInFlightScope inFlight;
                 if (!g_unloading.load()) UpdateFromSmtcSession(s, true);
-            });
+            }));
         playback = session.PlaybackInfoChanged(
-            [](Control::GlobalSystemMediaTransportControlsSession const& s,
+            Tracked([](Control::GlobalSystemMediaTransportControlsSession const& s,
                auto const&) {
                 CallbackInFlightScope inFlight;
                 if (!g_unloading.load()) UpdateFromSmtcSession(s);
-            });
+            }));
         timeline = session.TimelinePropertiesChanged(
-            [](Control::GlobalSystemMediaTransportControlsSession const& s,
+            Tracked([](Control::GlobalSystemMediaTransportControlsSession const& s,
                auto const&) {
                 CallbackInFlightScope inFlight;
                 if (!g_unloading.load()) UpdateFromSmtcSession(s);
-            });
+            }));
     } catch (...) {
     }
 
@@ -4612,139 +4817,152 @@ void TryAcquireSmtcManager() {
             5000);
         if (!mgr) return;
         g_smtcSessionsChangedToken =
-            mgr.SessionsChanged([](auto const&, auto const&) {
+            mgr.SessionsChanged(Tracked([](auto const&, auto const&) {
                 CallbackInFlightScope inFlight;
                 WakeCoordinator();
-            });
+            }));
         g_smtcCurrentChangedToken =
-            mgr.CurrentSessionChanged([](auto const&, auto const&) {
+            mgr.CurrentSessionChanged(Tracked([](auto const&, auto const&) {
                 CallbackInFlightScope inFlight;
                 WakeCoordinator();
-            });
+            }));
         g_smtcMgr = mgr;
     } catch (...) {
     }
 }
 
+// One evaluation of all media sources. Returns whether a native player (VLC,
+// MPC-HC) is the active source.
+bool CoordinatorPass() {
+    Settings s = GetSettingsSnapshot();
+    if (s.enableSmtc && !g_smtcMgr) TryAcquireSmtcManager();
+
+    // 1. Check Fullscreen & Monitor Topology
+    if (RefreshMonitorAndFullscreenState()) {
+        NotifyAllTaskbars();
+    }
+
+    // 2. Evaluate Active Media Source
+    bool smtcHasActive = false;
+    bool smtcIsPlaying = false;
+    Control::GlobalSystemMediaTransportControlsSession smtcBest{nullptr};
+    if (s.enableSmtc && g_smtcMgr) {
+        smtcBest = PickBestSmtcSession(g_smtcMgr);
+        if (smtcBest) {
+            try {
+                auto pb = smtcBest.GetPlaybackInfo();
+                auto status = pb ? pb.PlaybackStatus()
+                                 : Control::GlobalSystemMediaTransportControlsSessionPlaybackStatus::
+                                       Stopped;
+                if (status !=
+                    Control::GlobalSystemMediaTransportControlsSessionPlaybackStatus::
+                        Closed) {
+                    smtcHasActive = true;
+                    smtcIsPlaying =
+                        (status ==
+                         Control::GlobalSystemMediaTransportControlsSessionPlaybackStatus::
+                             Playing);
+                }
+            } catch (...) {
+            }
+        }
+    }
+
+    // Priority: Playing SMTC > Playing MPC-HC/VLC > Foreground/Last-active player
+    bool nativeMatched = false;
+    static HWND s_lastPlayerFgHwnd = nullptr;
+    HWND fgWnd = GetForegroundWindow();
+    if (fgWnd) {
+        DWORD fgPid = 0;
+        GetWindowThreadProcessId(fgWnd, &fgPid);
+        if (fgPid != GetCurrentProcessId()) {
+            s_lastPlayerFgHwnd = fgWnd;
+        }
+    }
+
+    if (!smtcIsPlaying) {
+        auto mpc = DetectMpcHc(s);
+        auto vlc = DetectVlc(s);
+        MediaSourceKind curSource = GetMediaStateSnapshot().source;
+
+        auto pickNative = [&](std::optional<NativePlayerInfo> const& p,
+                              MediaSourceKind kind) -> bool {
+            if (!p) return false;
+            if (p->isPlaying || !smtcHasActive || curSource == kind ||
+                (p->hwnd && s_lastPlayerFgHwnd == p->hwnd)) {
+                ApplyNativePlayerInfo(*p);
+                return true;
+            }
+            return false;
+        };
+
+        // Check whichever native player is playing or currently foreground/active
+        if (mpc && mpc->isPlaying) {
+            ApplyNativePlayerInfo(*mpc);
+            nativeMatched = true;
+        } else if (vlc && vlc->isPlaying) {
+            ApplyNativePlayerInfo(*vlc);
+            nativeMatched = true;
+        } else if (pickNative(mpc, MediaSourceKind::MpcHc)) {
+            nativeMatched = true;
+        } else if (pickNative(vlc, MediaSourceKind::Vlc)) {
+            nativeMatched = true;
+        }
+    }
+
+    static std::wstring s_thumbRetryTrackKey;
+    static int s_thumbRetryCount = 0;
+
+    if (!nativeMatched && smtcHasActive && smtcBest) {
+        bool needAttach = false;
+        {
+            std::lock_guard<std::mutex> lock(g_smtcMutex);
+            needAttach = (g_smtcSession != smtcBest);
+        }
+        if (needAttach) {
+            s_thumbRetryTrackKey.clear();
+            s_thumbRetryCount = 0;
+            AttachSmtcSession(smtcBest);
+            UpdateFromSmtcSession(smtcBest);
+        } else {
+            MediaState snap = GetMediaStateSnapshot();
+            if (snap.source == MediaSourceKind::Smtc &&
+                (snap.thumbnailBytes.empty() || snap.thumbIsStale)) {
+                if (snap.trackKey != s_thumbRetryTrackKey) {
+                    s_thumbRetryTrackKey = snap.trackKey;
+                    s_thumbRetryCount = 0;
+                }
+                if (s_thumbRetryCount < 8) {
+                    s_thumbRetryCount++;
+                    UpdateFromSmtcSession(smtcBest);
+                }
+            }
+        }
+    } else if (!smtcHasActive) {
+        s_thumbRetryTrackKey.clear();
+        s_thumbRetryCount = 0;
+        AttachSmtcSession(nullptr);
+    }
+
+    if (!smtcHasActive && !nativeMatched) {
+        ClearActiveMediaIfStale();
+    }
+    return nativeMatched;
+}
+
 void CoordinatorThreadMain() {
     winrt::init_apartment(winrt::apartment_type::multi_threaded);
 
-    Settings s = GetSettingsSnapshot();
     RefreshMonitorAndFullscreenState();
 
     while (!g_unloading.load(std::memory_order_acquire)) {
-        s = GetSettingsSnapshot();
-        if (s.enableSmtc && !g_smtcMgr) TryAcquireSmtcManager();
-
-        // 1. Check Fullscreen & Monitor Topology
-        if (RefreshMonitorAndFullscreenState()) {
-            NotifyAllTaskbars();
-        }
-
-        // 2. Evaluate Active Media Source
-        bool smtcHasActive = false;
-        bool smtcIsPlaying = false;
-        Control::GlobalSystemMediaTransportControlsSession smtcBest{nullptr};
-        if (s.enableSmtc && g_smtcMgr) {
-            smtcBest = PickBestSmtcSession(g_smtcMgr);
-            if (smtcBest) {
-                try {
-                    auto pb = smtcBest.GetPlaybackInfo();
-                    auto status = pb ? pb.PlaybackStatus()
-                                     : Control::GlobalSystemMediaTransportControlsSessionPlaybackStatus::
-                                           Stopped;
-                    if (status !=
-                        Control::GlobalSystemMediaTransportControlsSessionPlaybackStatus::
-                            Closed) {
-                        smtcHasActive = true;
-                        smtcIsPlaying =
-                            (status ==
-                             Control::GlobalSystemMediaTransportControlsSessionPlaybackStatus::
-                                 Playing);
-                    }
-                } catch (...) {
-                }
-            }
-        }
-
-        // Priority: Playing SMTC > Playing MPC-HC/VLC > Foreground/Last-active player
         bool nativeMatched = false;
-        static HWND s_lastPlayerFgHwnd = nullptr;
-        HWND fgWnd = GetForegroundWindow();
-        if (fgWnd) {
-            DWORD fgPid = 0;
-            GetWindowThreadProcessId(fgWnd, &fgPid);
-            if (fgPid != GetCurrentProcessId()) {
-                s_lastPlayerFgHwnd = fgWnd;
-            }
-        }
-
-        if (!smtcIsPlaying) {
-            auto mpc = DetectMpcHc(s);
-            auto vlc = DetectVlc(s);
-            MediaSourceKind curSource = GetMediaStateSnapshot().source;
-
-            auto pickNative = [&](std::optional<NativePlayerInfo> const& p,
-                                  MediaSourceKind kind) -> bool {
-                if (!p) return false;
-                if (p->isPlaying || !smtcHasActive || curSource == kind ||
-                    (p->hwnd && s_lastPlayerFgHwnd == p->hwnd)) {
-                    ApplyNativePlayerInfo(*p);
-                    return true;
-                }
-                return false;
-            };
-
-            // Check whichever native player is playing or currently foreground/active
-            if (mpc && mpc->isPlaying) {
-                ApplyNativePlayerInfo(*mpc);
-                nativeMatched = true;
-            } else if (vlc && vlc->isPlaying) {
-                ApplyNativePlayerInfo(*vlc);
-                nativeMatched = true;
-            } else if (pickNative(mpc, MediaSourceKind::MpcHc)) {
-                nativeMatched = true;
-            } else if (pickNative(vlc, MediaSourceKind::Vlc)) {
-                nativeMatched = true;
-            }
-        }
-
-        static std::wstring s_thumbRetryTrackKey;
-        static int s_thumbRetryCount = 0;
-
-        if (!nativeMatched && smtcHasActive && smtcBest) {
-            bool needAttach = false;
-            {
-                std::lock_guard<std::mutex> lock(g_smtcMutex);
-                needAttach = (g_smtcSession != smtcBest);
-            }
-            if (needAttach) {
-                s_thumbRetryTrackKey.clear();
-                s_thumbRetryCount = 0;
-                AttachSmtcSession(smtcBest);
-                UpdateFromSmtcSession(smtcBest);
-            } else {
-                MediaState snap = GetMediaStateSnapshot();
-                if (snap.source == MediaSourceKind::Smtc &&
-                    (snap.thumbnailBytes.empty() || snap.thumbIsStale)) {
-                    if (snap.trackKey != s_thumbRetryTrackKey) {
-                        s_thumbRetryTrackKey = snap.trackKey;
-                        s_thumbRetryCount = 0;
-                    }
-                    if (s_thumbRetryCount < 8) {
-                        s_thumbRetryCount++;
-                        UpdateFromSmtcSession(smtcBest);
-                    }
-                }
-            }
-        } else if (!smtcHasActive) {
-            s_thumbRetryTrackKey.clear();
-            s_thumbRetryCount = 0;
-            AttachSmtcSession(nullptr);
-        }
-
-        if (!smtcHasActive && !nativeMatched) {
-            ClearActiveMediaIfStale();
+        try {
+            nativeMatched = CoordinatorPass();
+        } catch (...) {
+            // Ending this thread would leave the player dead until a restart.
+            Wh_Log(L"Better Media Player: Media source check failed 0x%08X",
+                   winrt::to_hresult());
         }
 
         // Idle wait: 450ms when native player active (fast close/time sync),
@@ -5040,6 +5258,43 @@ FrameworkElement FindTrayFrameGrid(FrameworkElement const& root) {
     return nullptr;
 }
 
+// Set as Tag on a widget that got its own column in the system tray grid.
+constexpr wchar_t TRAY_COLUMN_TAG[] = L"BetterMediaPlayer_TrayColumn";
+
+// Removes one of our elements, and the tray column that was added for it.
+bool RemoveFromPanel(Controls::Panel const& panel, FrameworkElement const& el) {
+    uint32_t idx = 0;
+    if (!panel.Children().IndexOf(el, idx)) return false;
+    panel.Children().RemoveAt(idx);
+
+    auto grid = panel.try_as<Controls::Grid>();
+    if (grid && winrt::unbox_value_or<winrt::hstring>(el.Tag(), L"") ==
+                    TRAY_COLUMN_TAG) {
+        const int col = Controls::Grid::GetColumn(el);
+        if (col < (int)grid.ColumnDefinitions().Size()) {
+            grid.ColumnDefinitions().RemoveAt(col);
+            for (auto const& child : grid.Children()) {
+                auto fe = child.try_as<FrameworkElement>();
+                if (fe && Controls::Grid::GetColumn(fe) > col) {
+                    Controls::Grid::SetColumn(
+                        fe, Controls::Grid::GetColumn(fe) - 1);
+                }
+            }
+        }
+    }
+    el.Tag(nullptr);
+    return true;
+}
+
+// Whether the element is still part of the tree below `root`.
+bool IsInTree(FrameworkElement const& element, FrameworkElement const& root) {
+    for (DependencyObject node = element; node;
+         node = Media::VisualTreeHelper::GetParent(node)) {
+        if (node == root) return true;
+    }
+    return false;
+}
+
 int SweepModElements(DependencyObject const& node, int depth = 32) {
     if (!node || depth <= 0) return 0;
     int removed = 0;
@@ -5049,10 +5304,8 @@ int SweepModElements(DependencyObject const& node, int depth = 32) {
         auto child = Media::VisualTreeHelper::GetChild(node, i);
         if (auto fe = child.try_as<FrameworkElement>(); fe && panel) {
             auto name = fe.Name();
-            uint32_t idx = 0;
             if (std::wstring_view{name}.starts_with(MOD_PREFIX) &&
-                panel.Children().IndexOf(fe, idx)) {
-                panel.Children().RemoveAt(idx);
+                RemoveFromPanel(panel, fe)) {
                 removed++;
                 continue;
             }
@@ -5065,6 +5318,72 @@ int SweepModElements(DependencyObject const& node, int depth = 32) {
 // ============================================================================
 // Per-Taskbar XAML UI (Player Pill + Draggable Lyrics Pill + Flyout Popup)
 // ============================================================================
+
+// A drag on the lyrics pill. Moving only previews a line; the song seeks once,
+// to the position that Release() returns.
+struct LyricsDrag {
+    bool pressed = false;
+    bool moved = false;
+    double startX = 0.0;
+    double startY = 0.0;
+    int startLine = 0;
+    int targetLine = 0;
+    std::wstring trackKey;
+    std::vector<LyricLine> lines;  // The lyrics when the drag started.
+
+    void Press(double x, double y, MediaState const& ms) {
+        pressed = true;
+        moved = false;
+        startX = x;
+        startY = y;
+        startLine = ms.lyricsSynced
+                        ? std::max(0, FindActiveLyricIndex(
+                                          ms.lyrics, ComputeLivePositionSec(ms)))
+                        : 0;
+        targetLine = startLine;
+        trackKey = ms.trackKey;
+        lines = ms.lyricsSynced ? ms.lyrics : std::vector<LyricLine>{};
+    }
+
+    // Dragging right goes to earlier lines, dragging left to later ones.
+    // Returns the text to preview when another line is reached.
+    std::optional<std::wstring> Move(double x, double y, bool seekEnabled,
+                                     int thresholdPx) {
+        if (!pressed) return std::nullopt;
+        const double dx = x - startX;
+        if (std::abs(dx) >= 6.0 || std::abs(y - startY) >= 6.0) moved = true;
+        if (!moved || !seekEnabled || lines.empty()) return std::nullopt;
+
+        // Truncates towards zero, so nothing happens below the threshold.
+        const int step = -(int)(dx / std::max(12, thresholdPx));
+        const int target =
+            std::clamp(startLine + step, 0, (int)lines.size() - 1);
+        if (target == targetLine) return std::nullopt;
+        targetLine = target;
+        return (step < 0 ? L"◀ " : step > 0 ? L"▶ " : L"") +
+               FormatSeconds(lines[target].timeSec) + L"  " +
+               lines[target].text;
+    }
+
+    // Returns the position to seek to, if any. Dragging back to the start
+    // line, or a track change meanwhile, leaves the song alone.
+    std::optional<double> Release(std::wstring const& currentTrackKey) {
+        if (!pressed) return std::nullopt;
+        std::optional<double> seekTo;
+        if (moved && targetLine != startLine && targetLine >= 0 &&
+            targetLine < (int)lines.size() && lines[targetLine].timeSec >= 0.0 &&
+            currentTrackKey == trackKey) {
+            seekTo = lines[targetLine].timeSec;
+        }
+        Cancel();
+        return seekTo;
+    }
+
+    void Cancel() {
+        pressed = false;
+        lines.clear();
+    }
+};
 
 struct TaskbarUiInstance {
     HWND hWnd = nullptr;
@@ -5097,18 +5416,13 @@ struct TaskbarUiInstance {
     std::wstring lastMarqueeText;
 
     // Drag tracking state for lyrics seeking
-    bool dragPressed = false;
-    bool dragMoved = false;
-    double dragStartX = 0.0;
-    double dragStartY = 0.0;
-    int dragStartLineIdx = -1;
-    int dragTargetLineIdx = -1;
-    std::wstring dragTrackKey;
-    std::vector<LyricLine> dragLines;  // The lyrics when the drag started.
+    LyricsDrag drag;
 
     // Flyout Popups (separate: Lyrics-only popup vs Media Album Art & Info popup)
     enum class PopupKind { None, LyricsOnly, MediaInfo };
     Controls::Flyout flyout{nullptr};
+    winrt::event_token flyoutClosedToken{};
+    winrt::weak_ref<Controls::Border> popupCard;  // Of the last popup.
     bool flyoutOpen = false;
     PopupKind popupKind = PopupKind::None;
     Controls::Border popupArtBorder{nullptr};
@@ -5134,6 +5448,7 @@ struct TaskbarUiInstance {
     double popupSeekRatio = 0.0;
     double popupTrackWidth = 288.0;
     bool userSeekingSlider = false;
+    std::wstring sliderTrackKey;
 
     Controls::FontIcon popupPlayPauseIcon{nullptr};
     Controls::ScrollViewer lyricsScroll{nullptr};
@@ -5145,14 +5460,16 @@ struct TaskbarUiInstance {
     uint64_t popupThumbVersion = 0;
     int highlightedLyricLine = -1;
 
+    ULONGLONG builtTick = 0;
+    DWORD rebuildDelayMs = 0;
+
     // Cached render state
     uint64_t lastMediaVersion = 0;
     uint64_t lastThumbVersion = 0;
     uint64_t lastRoutingVersion = 0;
     std::wstring lastTrackKey;
-    size_t lastLyricsCount = 0;
+    size_t lastListsHash = 0;
     std::wstring lastLyricsSource;
-    size_t lastQueueCount = 0;
     bool lastLyricsLoading = false;
     int lastActiveLyricIdx = -2;
     PlayerPlacement placedPlayerMode = PlayerPlacement::TrayLeft;
@@ -5162,6 +5479,42 @@ struct TaskbarUiInstance {
     winrt::event_token lyricTickToken{};
     std::list<FrameworkElement::Loaded_revoker> loadedRevokers;
 };
+
+// Forgets a closed popup, including everything that was in it.
+void ReleasePopup(TaskbarUiInstance& ui) {
+    if (ui.popupWaveStoryboard) {
+        try { ui.popupWaveStoryboard.Stop(); } catch (...) {}
+    }
+    ui.popupWaveStoryboard = nullptr;
+    ui.popupWaveRunning = false;
+    ui.flyout = nullptr;
+    ui.flyoutOpen = false;
+    ui.popupKind = TaskbarUiInstance::PopupKind::None;
+    ui.popupArtBorder = nullptr;
+    ui.popupArtImage = nullptr;
+    ui.popupArtPlaceholder = nullptr;
+    ui.popupTitle = nullptr;
+    ui.popupSubtitle = nullptr;
+    ui.popupSwitchLabel = nullptr;
+    ui.popupSwitchRow = nullptr;
+    ui.popupSeekHitArea = nullptr;
+    ui.popupFlatFill = nullptr;
+    ui.popupWaveHost = nullptr;
+    ui.popupWaveFill = nullptr;
+    ui.popupWaveShift = nullptr;
+    ui.popupWaveClip = nullptr;
+    ui.popupSeekThumb = nullptr;
+    ui.popupPosText = nullptr;
+    ui.popupDurText = nullptr;
+    ui.popupPlayPauseIcon = nullptr;
+    ui.lyricsScroll = nullptr;
+    ui.lyricsListPanel = nullptr;
+    ui.mediaMainContent = nullptr;
+    ui.queueSection = nullptr;
+    ui.queueListPanel = nullptr;
+    ui.userSeekingSlider = false;
+    ui.showingQueueView = false;
+}
 
 struct ThreadUiStorage {
     std::unordered_map<HWND, TaskbarUiInstance> instances;
@@ -5345,7 +5698,7 @@ void ApplyImageBytesToImage(Controls::Image const& img,
             auto weakPh = winrt::make_weak(placeholder);
             auto sharedBytes = std::make_shared<const std::vector<uint8_t>>(bytes);
 
-            bmp.ImageOpened([weakImg, bytesLen = bytes.size(), decodeWidth](
+            bmp.ImageOpened(Tracked([weakImg, bytesLen = bytes.size(), decodeWidth](
                                 auto const&, RoutedEventArgs const&) {
                 if (g_unloading.load(std::memory_order_acquire)) return;
                 Wh_Log(L"Better Media Player: ImageOpened OK (%zu bytes, targetPx=%d)",
@@ -5356,9 +5709,9 @@ void ApplyImageBytesToImage(Controls::Image const& img,
                     } catch (...) {
                     }
                 }
-            });
+            }));
 
-            bmp.ImageFailed([weakImg, weakBmp, weakPh, sharedBytes, decodeWidth](
+            bmp.ImageFailed(Tracked([weakImg, weakBmp, weakPh, sharedBytes, decodeWidth](
                                 auto const&, ExceptionRoutedEventArgs const& e) {
                 if (g_unloading.load(std::memory_order_acquire)) return;
                 auto im = weakImg.get();
@@ -5379,7 +5732,7 @@ void ApplyImageBytesToImage(Controls::Image const& img,
                     im.Source(nullptr);
                     if (ph) ph.Visibility(Visibility::Visible);
                 }
-            });
+            }));
 
             img.Source(bmp);
             img.Visibility(Visibility::Visible);
@@ -5598,6 +5951,9 @@ void RefreshPopupUi(TaskbarUiInstance& ui,
                                        L"/" + std::to_wstring(total);
                     if (!c.artistName.empty()) lbl += L" · " + c.artistName;
                     ui.popupSwitchLabel.Text(lbl);
+                } else if (!st.lyrics.empty()) {
+                    ui.popupSwitchLabel.Text(st.lyricsSource + L" (" +
+                                             std::to_wstring(total) + L" more)");
                 } else {
                     ui.popupSwitchLabel.Text(L"Off (" + std::to_wstring(total) +
                                              L" found)");
@@ -5648,11 +6004,11 @@ void RefreshPopupUi(TaskbarUiInstance& ui,
                     rowBtn.Content(textTb);
 
                     double targetSec = line.timeSec;
-                    rowBtn.Click([targetSec](auto const&, auto const&) {
+                    rowBtn.Click(Tracked([targetSec](auto const&, auto const&) {
                         if (targetSec >= 0.0) {
                             SendPlayerSeekSeconds(targetSec);
                         }
-                    });
+                    }));
                     ui.lyricsListPanel.Children().Append(rowBtn);
                 }
             }
@@ -5783,9 +6139,9 @@ void RefreshPopupUi(TaskbarUiInstance& ui,
                 }
 
                 qBtn.Content(g);
-                qBtn.Click([qi](auto const&, auto const&) {
+                qBtn.Click(Tracked([qi](auto const&, auto const&) {
                     SendQueueItemActivate(qi);
-                });
+                }));
                 ui.queueListPanel.Children().Append(qBtn);
             }
         }
@@ -5876,16 +6232,16 @@ void ShowLyricsOnlyFlyout(TaskbarUiInstance& ui,
     switchLbl.Margin({2, 0, 2, 0});
     auto nextCandBtn = MakeIconButton(L"\uE76C", 24, 10, true);
 
-    prevCandBtn.Click([](auto const&, auto const&) {
+    prevCandBtn.Click(Tracked([](auto const&, auto const&) {
         auto ms = GetMediaStateSnapshot();
         SelectLyricsCandidate(ms.activeLyricCandidateIdx - 1);
         NotifyAllTaskbars();
-    });
-    nextCandBtn.Click([](auto const&, auto const&) {
+    }));
+    nextCandBtn.Click(Tracked([](auto const&, auto const&) {
         auto ms = GetMediaStateSnapshot();
         SelectLyricsCandidate(ms.activeLyricCandidateIdx + 1);
         NotifyAllTaskbars();
-    });
+    }));
 
     switchRow.Children().Append(prevCandBtn);
     switchRow.Children().Append(switchLbl);
@@ -5894,14 +6250,14 @@ void ShowLyricsOnlyFlyout(TaskbarUiInstance& ui,
 
     auto closeBtn = MakeIconButton(L"\uE8BB", 28, 12, true);
     HWND hWndKey = ui.hWnd;
-    closeBtn.Click([hWndKey](auto const&, auto const&) {
+    closeBtn.Click(Tracked([hWndKey](auto const&, auto const&) {
         auto& st = GetThreadUiStorage();
         if (auto it = st.instances.find(hWndKey); it != st.instances.end()) {
             if (it->second.flyout) {
                 try { it->second.flyout.Hide(); } catch (...) {}
             }
         }
-    });
+    }));
     Controls::Grid::SetColumn(closeBtn, 2);
 
     hdr.Children().Append(titleTb);
@@ -5928,16 +6284,20 @@ void ShowLyricsOnlyFlyout(TaskbarUiInstance& ui,
 
     card.Child(root);
     flyout.Content(card);
-    flyout.Closed([hWndKey](auto const&, auto const&) {
+    ui.flyoutClosedToken = flyout.Closed(Tracked([hWndKey](auto const& sender, auto const&) {
         auto& st = GetThreadUiStorage();
         if (auto it = st.instances.find(hWndKey); it != st.instances.end()) {
-            it->second.flyoutOpen = false;
-            it->second.popupKind = TaskbarUiInstance::PopupKind::None;
-            it->second.flyout = nullptr;
+            // This may arrive after another popup has already been opened.
+            if (it->second.flyout &&
+                it->second.flyout != sender.template try_as<Controls::Flyout>()) {
+                return;
+            }
+            ReleasePopup(it->second);
         }
-    });
+    }));
 
     ui.flyout = flyout;
+    ui.popupCard = card;
     ui.flyoutOpen = true;
     ui.popupKind = TaskbarUiInstance::PopupKind::LyricsOnly;
     ui.popupArtBorder = nullptr;
@@ -5972,9 +6332,7 @@ void ShowLyricsOnlyFlyout(TaskbarUiInstance& ui,
     try {
         flyout.ShowAt(anchor);
     } catch (...) {
-        ui.flyoutOpen = false;
-        ui.popupKind = TaskbarUiInstance::PopupKind::None;
-        ui.flyout = nullptr;
+        ReleasePopup(ui);
     }
 }
 
@@ -6148,7 +6506,7 @@ void ShowMediaInfoFlyout(TaskbarUiInstance& ui,
         UpdateCustomSeekVisual(inst, targetSec, ms.durationSec, ms.isPlaying);
     };
 
-    seekHit.PointerPressed([hWndKey, updateDragFromPoint](
+    seekHit.PointerPressed(Tracked([hWndKey, updateDragFromPoint](
                                winrt::Windows::Foundation::IInspectable const& sender,
                                Input::PointerRoutedEventArgs const& e) {
         auto& st = GetThreadUiStorage();
@@ -6157,13 +6515,15 @@ void ShowMediaInfoFlyout(TaskbarUiInstance& ui,
         auto ms = GetMediaStateSnapshot();
         if (ms.durationSec <= 0.0 || !ms.canSeek) return;
         if (auto g = sender.try_as<Controls::Grid>()) {
+            if (!e.GetCurrentPoint(g).Properties().IsLeftButtonPressed()) return;
             it->second.userSeekingSlider = true;
+            it->second.sliderTrackKey = ms.trackKey;
             g.CapturePointer(e.Pointer());
             updateDragFromPoint(e.GetCurrentPoint(g).Position());
             e.Handled(true);
         }
-    });
-    seekHit.PointerMoved([hWndKey, updateDragFromPoint](
+    }));
+    seekHit.PointerMoved(Tracked([hWndKey, updateDragFromPoint](
                              winrt::Windows::Foundation::IInspectable const& sender,
                              Input::PointerRoutedEventArgs const& e) {
         auto& st = GetThreadUiStorage();
@@ -6173,7 +6533,7 @@ void ShowMediaInfoFlyout(TaskbarUiInstance& ui,
             updateDragFromPoint(e.GetCurrentPoint(g).Position());
             e.Handled(true);
         }
-    });
+    }));
     auto finishSeek = [hWndKey, updateDragFromPoint](
                           winrt::Windows::Foundation::IInspectable const& sender,
                           Input::PointerRoutedEventArgs const& e) {
@@ -6186,13 +6546,20 @@ void ShowMediaInfoFlyout(TaskbarUiInstance& ui,
             updateDragFromPoint(e.GetCurrentPoint(g).Position());
         }
         auto ms = GetMediaStateSnapshot();
-        if (ms.durationSec > 0.0) {
+        if (ms.durationSec > 0.0 && ms.trackKey == it->second.sliderTrackKey) {
             SendPlayerSeekSeconds(it->second.popupSeekRatio * ms.durationSec);
         }
         e.Handled(true);
     };
-    seekHit.PointerReleased(finishSeek);
-    seekHit.PointerCanceled(finishSeek);
+    // Taken away without a release: no seek, and the bar follows the song again.
+    auto cancelSeek = [hWndKey](auto const&, auto const&) {
+        auto& st = GetThreadUiStorage();
+        auto it = st.instances.find(hWndKey);
+        if (it != st.instances.end()) it->second.userSeekingSlider = false;
+    };
+    seekHit.PointerReleased(Tracked(finishSeek));
+    seekHit.PointerCanceled(Tracked(cancelSeek));
+    seekHit.PointerCaptureLost(Tracked(cancelSeek));
 
     // Transport Controls Row: -10s + Prev + Big White Circle Play/Pause + Next + +10s
     Controls::StackPanel ctrlRow;
@@ -6233,11 +6600,11 @@ void ShowMediaInfoFlyout(TaskbarUiInstance& ui,
     fwd10Tip.Content(winrt::box_value(L"+10 seconds"));
     Controls::ToolTipService::SetToolTip(pFwd10, fwd10Tip);
 
-    pBack10.Click([](auto const&, auto const&) { SendPlayerSeekDelta(-10.0); });
-    pPrev.Click([](auto const&, auto const&) { SendPlayerPrev(); });
-    pPlay.Click([](auto const&, auto const&) { SendPlayerPlayPause(); });
-    pNext.Click([](auto const&, auto const&) { SendPlayerNext(); });
-    pFwd10.Click([](auto const&, auto const&) { SendPlayerSeekDelta(10.0); });
+    pBack10.Click(Tracked([](auto const&, auto const&) { SendPlayerSeekDelta(-10.0); }));
+    pPrev.Click(Tracked([](auto const&, auto const&) { SendPlayerPrev(); }));
+    pPlay.Click(Tracked([](auto const&, auto const&) { SendPlayerPlayPause(); }));
+    pNext.Click(Tracked([](auto const&, auto const&) { SendPlayerNext(); }));
+    pFwd10.Click(Tracked([](auto const&, auto const&) { SendPlayerSeekDelta(10.0); }));
 
     ctrlRow.Children().Append(pBack10);
     ctrlRow.Children().Append(pPrev);
@@ -6271,7 +6638,7 @@ void ShowMediaInfoFlyout(TaskbarUiInstance& ui,
     qSection.Children().Append(qTop);
     qSection.Children().Append(qScroll);
 
-    queueToggleBtn.Click([hWndKey](auto const&, auto const&) {
+    queueToggleBtn.Click(Tracked([hWndKey](auto const&, auto const&) {
         auto& st = GetThreadUiStorage();
         if (auto it = st.instances.find(hWndKey); it != st.instances.end()) {
             it->second.showingQueueView = true;
@@ -6280,8 +6647,8 @@ void ShowMediaInfoFlyout(TaskbarUiInstance& ui,
             if (it->second.queueSection)
                 it->second.queueSection.Visibility(Visibility::Visible);
         }
-    });
-    qBackBtn.Click([hWndKey](auto const&, auto const&) {
+    }));
+    qBackBtn.Click(Tracked([hWndKey](auto const&, auto const&) {
         auto& st = GetThreadUiStorage();
         if (auto it = st.instances.find(hWndKey); it != st.instances.end()) {
             it->second.showingQueueView = false;
@@ -6290,30 +6657,27 @@ void ShowMediaInfoFlyout(TaskbarUiInstance& ui,
             if (it->second.mediaMainContent)
                 it->second.mediaMainContent.Visibility(Visibility::Visible);
         }
-    });
+    }));
 
     root.Children().Append(mainView);
     root.Children().Append(qSection);
     card.Child(root);
 
     flyout.Content(card);
-    flyout.Closed([hWndKey](auto const&, auto const&) {
+    ui.flyoutClosedToken = flyout.Closed(Tracked([hWndKey](auto const& sender, auto const&) {
         auto& st = GetThreadUiStorage();
         if (auto it = st.instances.find(hWndKey); it != st.instances.end()) {
-            it->second.flyoutOpen = false;
-            it->second.popupKind = TaskbarUiInstance::PopupKind::None;
-            it->second.userSeekingSlider = false;
-            it->second.showingQueueView = false;
-            if (it->second.popupWaveStoryboard) {
-                try { it->second.popupWaveStoryboard.Stop(); } catch (...) {}
-                it->second.popupWaveStoryboard = nullptr;
+            // This may arrive after another popup has already been opened.
+            if (it->second.flyout &&
+                it->second.flyout != sender.template try_as<Controls::Flyout>()) {
+                return;
             }
-            it->second.popupWaveRunning = false;
-            it->second.flyout = nullptr;
+            ReleasePopup(it->second);
         }
-    });
+    }));
 
     ui.flyout = flyout;
+    ui.popupCard = card;
     ui.flyoutOpen = true;
     ui.popupKind = TaskbarUiInstance::PopupKind::MediaInfo;
     ui.showingQueueView = false;
@@ -6347,9 +6711,7 @@ void ShowMediaInfoFlyout(TaskbarUiInstance& ui,
     try {
         flyout.ShowAt(anchor);
     } catch (...) {
-        ui.flyoutOpen = false;
-        ui.popupKind = TaskbarUiInstance::PopupKind::None;
-        ui.flyout = nullptr;
+        ReleasePopup(ui);
     }
 }
 
@@ -6418,11 +6780,11 @@ void BuildPlayerWidget(TaskbarUiInstance& ui, Settings const& s) {
         fwd10Btn.Visibility(Visibility::Collapsed);
     }
 
-    back10Btn.Click([](auto const&, auto const&) { SendPlayerSeekDelta(-10.0); });
-    prevBtn.Click([](auto const&, auto const&) { SendPlayerPrev(); });
-    playBtn.Click([](auto const&, auto const&) { SendPlayerPlayPause(); });
-    nextBtn.Click([](auto const&, auto const&) { SendPlayerNext(); });
-    fwd10Btn.Click([](auto const&, auto const&) { SendPlayerSeekDelta(10.0); });
+    back10Btn.Click(Tracked([](auto const&, auto const&) { SendPlayerSeekDelta(-10.0); }));
+    prevBtn.Click(Tracked([](auto const&, auto const&) { SendPlayerPrev(); }));
+    playBtn.Click(Tracked([](auto const&, auto const&) { SendPlayerPlayPause(); }));
+    nextBtn.Click(Tracked([](auto const&, auto const&) { SendPlayerNext(); }));
+    fwd10Btn.Click(Tracked([](auto const&, auto const&) { SendPlayerSeekDelta(10.0); }));
 
     row.Children().Append(artBorder);
     row.Children().Append(infoStack);
@@ -6434,16 +6796,16 @@ void BuildPlayerWidget(TaskbarUiInstance& ui, Settings const& s) {
     border.Child(row);
 
     HWND hWndKey = ui.hWnd;
-    border.PointerEntered([](winrt::Windows::Foundation::IInspectable const& sender, auto const&) {
+    border.PointerEntered(Tracked([](winrt::Windows::Foundation::IInspectable const& sender, auto const&) {
         if (auto b = sender.try_as<Controls::Border>()) {
             b.Background(Brush(ThemeHoverBg(22)));
         }
-    });
-    border.PointerExited([](winrt::Windows::Foundation::IInspectable const& sender, auto const&) {
+    }));
+    border.PointerExited(Tracked([](winrt::Windows::Foundation::IInspectable const& sender, auto const&) {
         if (auto b = sender.try_as<Controls::Border>()) {
             ApplyPillRestBackground(b, GetSettingsSnapshot().backgroundStyle);
         }
-    });
+    }));
 
     // Click album art or info text -> open Media Album Art & Info popup
     auto openPopup = [hWndKey](auto const&, Input::PointerRoutedEventArgs const& e) {
@@ -6455,8 +6817,8 @@ void BuildPlayerWidget(TaskbarUiInstance& ui, Settings const& s) {
             }
         }
     };
-    artBorder.PointerPressed(openPopup);
-    infoStack.PointerPressed(openPopup);
+    artBorder.PointerPressed(Tracked(openPopup));
+    infoStack.PointerPressed(Tracked(openPopup));
 
     ui.playerBorder = border;
     ui.artBorder = artBorder;
@@ -6527,18 +6889,18 @@ void BuildLyricsWidget(TaskbarUiInstance& ui, Settings const& s) {
 
     HWND hWndKey = ui.hWnd;
 
-    border.PointerEntered([](winrt::Windows::Foundation::IInspectable const& sender, auto const&) {
+    border.PointerEntered(Tracked([](winrt::Windows::Foundation::IInspectable const& sender, auto const&) {
         if (auto b = sender.try_as<Controls::Border>()) {
             b.Background(Brush(ThemeHoverBg(22)));
         }
-    });
-    border.PointerExited([](winrt::Windows::Foundation::IInspectable const& sender, auto const&) {
+    }));
+    border.PointerExited(Tracked([](winrt::Windows::Foundation::IInspectable const& sender, auto const&) {
         if (auto b = sender.try_as<Controls::Border>()) {
             ApplyPillRestBackground(b, GetSettingsSnapshot().backgroundStyle);
         }
-    });
+    }));
 
-    border.PointerPressed([hWndKey](winrt::Windows::Foundation::IInspectable const& sender,
+    border.PointerPressed(Tracked([hWndKey](winrt::Windows::Foundation::IInspectable const& sender,
                                     Input::PointerRoutedEventArgs const& e) {
         auto& store = GetThreadUiStorage();
         auto it = store.instances.find(hWndKey);
@@ -6550,10 +6912,7 @@ void BuildLyricsWidget(TaskbarUiInstance& ui, Settings const& s) {
         auto point = e.GetCurrentPoint(b);
         if (!point.Properties().IsLeftButtonPressed()) return;
         auto pt = point.Position();
-        inst.dragPressed = true;
-        inst.dragMoved = false;
-        inst.dragStartX = pt.X;
-        inst.dragStartY = pt.Y;
+        inst.drag.Press(pt.X, pt.Y, GetMediaStateSnapshot());
         if (inst.marqueeStoryboard) {
             try { inst.marqueeStoryboard.Stop(); } catch (...) {}
         }
@@ -6561,71 +6920,36 @@ void BuildLyricsWidget(TaskbarUiInstance& ui, Settings const& s) {
             inst.lyricsMarqueeTransform.X(0.0);
         }
 
-        auto ms = GetMediaStateSnapshot();
-        double pos = ComputeLivePositionSec(ms);
-        inst.dragStartLineIdx =
-            ms.lyricsSynced ? FindActiveLyricIndex(ms.lyrics, pos) : -1;
-        if (inst.dragStartLineIdx < 0) inst.dragStartLineIdx = 0;
-        inst.dragTargetLineIdx = inst.dragStartLineIdx;
-        inst.dragTrackKey = ms.trackKey;
-        inst.dragLines = ms.lyricsSynced ? std::move(ms.lyrics)
-                                         : std::vector<LyricLine>{};
-
         b.CapturePointer(e.Pointer());
         e.Handled(true);
-    });
+    }));
 
-    border.PointerMoved([hWndKey](winrt::Windows::Foundation::IInspectable const& sender,
+    border.PointerMoved(Tracked([hWndKey](winrt::Windows::Foundation::IInspectable const& sender,
                                   Input::PointerRoutedEventArgs const& e) {
         auto& store = GetThreadUiStorage();
         auto it = store.instances.find(hWndKey);
         if (it == store.instances.end()) return;
         auto& inst = it->second;
-        if (!inst.dragPressed) return;
+        if (!inst.drag.pressed) return;
 
         auto b = sender.try_as<Controls::Border>();
         if (!b) return;
 
-        auto pt = e.GetCurrentPoint(b).Position();
-        double dx = pt.X - inst.dragStartX;
-        double dy = pt.Y - inst.dragStartY;
-        if (!inst.dragMoved && (std::abs(dx) >= 6.0 || std::abs(dy) >= 6.0)) {
-            inst.dragMoved = true;
-        }
-        if (!inst.dragMoved) return;
-
         Settings curS = GetSettingsSnapshot();
-        if (!curS.lyricsDragSeek) return;
-
-        auto const& lines = inst.dragLines;
-        if (lines.empty()) return;
-
+        auto pt = e.GetCurrentPoint(b).Position();
+        auto preview = inst.drag.Move(pt.X, pt.Y, curS.lyricsDragSeek,
+                                      curS.lyricsDragThresholdPx);
+        if (!inst.drag.moved || !curS.lyricsDragSeek ||
+            inst.drag.lines.empty()) {
+            return;
+        }
         if (inst.lyricsDragTransform) {
-            inst.lyricsDragTransform.X(std::clamp(dx * 0.35, -36.0, 36.0));
+            inst.lyricsDragTransform.X(
+                std::clamp((pt.X - inst.drag.startX) * 0.35, -36.0, 36.0));
         }
-
-        double thresh = (double)std::max(12, curS.lyricsDragThresholdPx);
-        // Drag RIGHT (dx > 0) -> previous line (-step). Drag LEFT (dx < 0) -> next line (+step).
-        int step = 0;
-        if (dx >= thresh) {
-            step = -(int)std::floor(dx / thresh);
-        } else if (dx <= -thresh) {
-            step = (int)std::floor(-dx / thresh);
-        }
-
-        // Only previews the line: the song seeks when the button is released.
-        int target = std::clamp(inst.dragStartLineIdx + step, 0,
-                                (int)lines.size() - 1);
-        if (target != inst.dragTargetLineIdx) {
-            inst.dragTargetLineIdx = target;
-            if (inst.lyricsText) {
-                std::wstring arrow = step < 0 ? L"◀ " : (step > 0 ? L"▶ " : L"");
-                inst.lyricsText.Text(arrow + FormatSeconds(lines[target].timeSec) +
-                                     L"  " + lines[target].text);
-            }
-        }
+        if (preview && inst.lyricsText) inst.lyricsText.Text(*preview);
         e.Handled(true);
-    });
+    }));
 
     auto finishDrag = [hWndKey](winrt::Windows::Foundation::IInspectable const& sender,
                                 Input::PointerRoutedEventArgs const& e) {
@@ -6633,34 +6957,26 @@ void BuildLyricsWidget(TaskbarUiInstance& ui, Settings const& s) {
         auto it = store.instances.find(hWndKey);
         if (it == store.instances.end()) return;
         auto& inst = it->second;
-        if (!inst.dragPressed) return;
-        inst.dragPressed = false;
-        auto lines = std::exchange(inst.dragLines, {});
+        if (!inst.drag.pressed) return;
+        auto seekTo = inst.drag.Release(GetMediaStateSnapshot().trackKey);
         inst.lastMarqueeText.clear();
 
         if (auto b = sender.try_as<Controls::Border>()) {
             try { b.ReleasePointerCapture(e.Pointer()); } catch (...) {}
         }
         if (inst.lyricsDragTransform) inst.lyricsDragTransform.X(0.0);
+        e.Handled(true);
 
-        if (!inst.dragMoved) {
+        if (!inst.drag.moved) {
             // Simple click -> open lyrics-only popup!
             if (inst.lyricsBorder) {
                 ShowLyricsOnlyFlyout(inst, inst.lyricsBorder);
             }
-        } else {
-            // Dragging back to the start line, or a track change meanwhile,
-            // leaves the song alone.
-            int target = inst.dragTargetLineIdx;
-            if (target != inst.dragStartLineIdx && target >= 0 &&
-                target < (int)lines.size() && lines[target].timeSec >= 0.0 &&
-                GetMediaStateSnapshot().trackKey == inst.dragTrackKey) {
-                SendPlayerSeekSeconds(lines[target].timeSec);
-            }
-            inst.lastActiveLyricIdx = -2;
-            RefreshUiOnCurrentThread();
+            return;
         }
-        e.Handled(true);
+        if (seekTo) SendPlayerSeekSeconds(*seekTo);
+        inst.lastActiveLyricIdx = -2;
+        RefreshUiOnCurrentThread();
     };
 
     // The drag was taken away (not released): no seek.
@@ -6668,20 +6984,19 @@ void BuildLyricsWidget(TaskbarUiInstance& ui, Settings const& s) {
                                 Input::PointerRoutedEventArgs const&) {
         auto& store = GetThreadUiStorage();
         auto it = store.instances.find(hWndKey);
-        if (it == store.instances.end() || !it->second.dragPressed) return;
+        if (it == store.instances.end() || !it->second.drag.pressed) return;
         auto& inst = it->second;
-        inst.dragPressed = false;
-        inst.dragLines.clear();
+        inst.drag.Cancel();
         inst.lastMarqueeText.clear();
         if (inst.lyricsDragTransform) inst.lyricsDragTransform.X(0.0);
         inst.lastActiveLyricIdx = -2;
         RefreshUiOnCurrentThread();
     };
-    border.PointerReleased(finishDrag);
-    border.PointerCanceled(cancelDrag);
-    border.PointerCaptureLost(cancelDrag);
+    border.PointerReleased(Tracked(finishDrag));
+    border.PointerCanceled(Tracked(cancelDrag));
+    border.PointerCaptureLost(Tracked(cancelDrag));
 
-    border.PointerWheelChanged([](winrt::Windows::Foundation::IInspectable const&,
+    border.PointerWheelChanged(Tracked([](winrt::Windows::Foundation::IInspectable const&,
                                   Input::PointerRoutedEventArgs const& e) {
         Settings curS = GetSettingsSnapshot();
         if (!curS.lyricsWheelSeek) return;
@@ -6696,7 +7011,7 @@ void BuildLyricsWidget(TaskbarUiInstance& ui, Settings const& s) {
             SendPlayerSeekSeconds(ms.lyrics[target].timeSec);
             e.Handled(true);
         }
-    });
+    }));
 
     ui.lyricsBorder = border;
     ui.lyricsGlyph = glyph;
@@ -6732,6 +7047,7 @@ void AttachWidgetToTaskbar(FrameworkElement const& root,
                     }
                 }
                 Controls::Grid::SetColumn(widget, 0);
+                widget.Tag(winrt::box_value(TRAY_COLUMN_TAG));
                 trayGrid.Children().Append(widget);
                 return;
             }
@@ -6771,10 +7087,7 @@ void RemoveWidgetFromParent(Controls::Border const& widget) {
     try {
         auto parent = Media::VisualTreeHelper::GetParent(widget);
         if (auto panel = parent.try_as<Controls::Panel>()) {
-            uint32_t idx = 0;
-            if (panel.Children().IndexOf(widget, idx)) {
-                panel.Children().RemoveAt(idx);
-            }
+            RemoveFromPanel(panel, widget);
         }
     } catch (...) {
     }
@@ -6793,13 +7106,13 @@ void StartLyricsMarqueeIfNeeded(TaskbarUiInstance& ui, std::wstring const& text)
 
     HWND hWndKey = ui.hWnd;
     if (auto dq = winrt::Windows::System::DispatcherQueue::GetForCurrentThread()) {
-        dq.TryEnqueue([hWndKey, text]() {
+        dq.TryEnqueue(Tracked([hWndKey, text]() {
             if (g_unloading.load(std::memory_order_acquire)) return;
             auto& store = GetThreadUiStorage();
             auto it = store.instances.find(hWndKey);
             if (it == store.instances.end()) return;
             auto& inst = it->second;
-            if (inst.dragPressed || inst.lastMarqueeText != text ||
+            if (inst.drag.pressed || inst.lastMarqueeText != text ||
                 !inst.lyricsText || !inst.lyricsClipScroll ||
                 !inst.lyricsMarqueeTransform) {
                 return;
@@ -6829,12 +7142,12 @@ void StartLyricsMarqueeIfNeeded(TaskbarUiInstance& ui, std::wstring const& text)
                 sb.Begin();
             } catch (...) {
             }
-        });
+        }));
     }
 }
 
 void UpdateLyricsDisplayOnUi(TaskbarUiInstance& ui, MediaState const& st) {
-    if (!ui.lyricsText || ui.dragPressed) return;
+    if (!ui.lyricsText || ui.drag.pressed) return;
 
     auto setText = [&](std::wstring const& txt) {
         ui.lyricsText.Text(txt);
@@ -6863,6 +7176,38 @@ void UpdateLyricsDisplayOnUi(TaskbarUiInstance& ui, MediaState const& st) {
     }
 }
 
+// Takes the widgets of one taskbar down and resets its state.
+void DestroyTaskbarUi(TaskbarUiInstance& ui) {
+    if (ui.lyricTimer) {
+        try {
+            ui.lyricTimer.Stop();
+            if (ui.lyricTickToken.value) ui.lyricTimer.Tick(ui.lyricTickToken);
+        } catch (...) {
+        }
+    }
+    if (ui.marqueeStoryboard) {
+        try { ui.marqueeStoryboard.Stop(); } catch (...) {}
+    }
+    if (ui.popupWaveStoryboard) {
+        try { ui.popupWaveStoryboard.Stop(); } catch (...) {}
+    }
+    if (ui.flyout) {
+        try {
+            ui.flyout.Closed(ui.flyoutClosedToken);
+            ui.flyout.Hide();
+        } catch (...) {
+        }
+    }
+    // XAML never releases a popup that was open when its taskbar went away: at
+    // least empty it.
+    if (auto card = ui.popupCard.get()) {
+        try { card.Child(nullptr); } catch (...) {}
+    }
+    RemoveWidgetFromParent(ui.playerBorder);
+    RemoveWidgetFromParent(ui.lyricsBorder);
+    ui = TaskbarUiInstance{};
+}
+
 void EnsureTaskbarUiCreated(HWND hWnd, bool isSecondary, XamlRoot const& xr) {
     if (!xr || g_unloading.load(std::memory_order_acquire)) return;
     auto root = xr.Content().try_as<FrameworkElement>();
@@ -6875,6 +7220,22 @@ void EnsureTaskbarUiCreated(HWND hWnd, bool isSecondary, XamlRoot const& xr) {
 
     auto& store = GetThreadUiStorage();
     auto& ui = store.instances[hWnd];
+
+    // Windows rebuilds the taskbar's contents for some display changes, and at
+    // sign-in they may not exist yet. Widgets that are not in the current tree
+    // are built again, at growing intervals if that keeps failing.
+    if (ui.playerBorder) {
+        if (IsInTree(ui.playerBorder, root) && IsInTree(ui.lyricsBorder, root)) {
+            ui.rebuildDelayMs = 0;
+        } else if (GetTickCount64() - ui.builtTick >= ui.rebuildDelayMs) {
+            Wh_Log(L"Better Media Player: Widgets lost their taskbar, rebuilding");
+            const DWORD nextDelay =
+                std::clamp<DWORD>(ui.rebuildDelayMs * 2, 1000, 60000);
+            DestroyTaskbarUi(ui);
+            ui.rebuildDelayMs = nextDelay;
+        }
+    }
+
     ui.hWnd = hWnd;
     ui.isSecondary = isSecondary;
     ui.xamlRoot = xr;
@@ -6885,6 +7246,7 @@ void EnsureTaskbarUiCreated(HWND hWnd, bool isSecondary, XamlRoot const& xr) {
         Wh_Log(L"Better Media Player: Creating UI hwnd=%p secondary=%d root=%s",
                hWnd, isSecondary ? 1 : 0,
                winrt::get_class_name(root).c_str());
+        ui.builtTick = GetTickCount64();
         SweepModElements(root);
         BuildPlayerWidget(ui, s);
         BuildLyricsWidget(ui, s);
@@ -6926,7 +7288,7 @@ void EnsureTaskbarUiCreated(HWND hWnd, bool isSecondary, XamlRoot const& xr) {
         DispatcherTimer timer;
         timer.Interval(std::chrono::milliseconds(200));
         HWND hWndKey = hWnd;
-        ui.lyricTickToken = timer.Tick([hWndKey](auto const&, auto const&) {
+        ui.lyricTickToken = timer.Tick(Tracked([hWndKey](auto const&, auto const&) {
             if (g_unloading.load(std::memory_order_acquire)) return;
             auto& stStore = GetThreadUiStorage();
             auto it = stStore.instances.find(hWndKey);
@@ -6936,7 +7298,7 @@ void EnsureTaskbarUiCreated(HWND hWnd, bool isSecondary, XamlRoot const& xr) {
             if (it->second.flyoutOpen) {
                 RefreshPopupUi(it->second, ms, false);
             }
-        });
+        }));
         ui.lyricTimer = timer;
     }
 }
@@ -6993,16 +7355,19 @@ void RefreshSingleUi(TaskbarUiInstance& ui) {
         ui.lyricsBorder.MaxWidth((double)std::clamp(s.lyricsMaxWidth, 160, 800));
     }
 
+    // By content: another version of the lyrics, or the queue of the next song,
+    // often has the same number of lines.
+    const size_t listsHash = ui.lastMediaVersion == ms.version
+                                 ? ui.lastListsHash
+                                 : HashLyricsAndQueue(ms);
     bool listChanged = (ui.lastTrackKey != ms.trackKey ||
-                        ui.lastLyricsCount != ms.lyrics.size() ||
+                        ui.lastListsHash != listsHash ||
                         ui.lastLyricsSource != ms.lyricsSource ||
-                        ui.lastQueueCount != ms.queue.size() ||
                         ui.lastLyricsLoading != ms.lyricsLoading);
     if (listChanged) {
         ui.lastTrackKey = ms.trackKey;
-        ui.lastLyricsCount = ms.lyrics.size();
+        ui.lastListsHash = listsHash;
         ui.lastLyricsSource = ms.lyricsSource;
-        ui.lastQueueCount = ms.queue.size();
         ui.lastLyricsLoading = ms.lyricsLoading;
         ui.lastActiveLyricIdx = -2;
     }
@@ -7067,31 +7432,7 @@ void CleanupUiOnCurrentThread() {
     if (!t_uiStorage.has_value()) return;
     auto& store = *t_uiStorage;
     for (auto& [hwnd, ui] : store.instances) {
-        if (ui.lyricTimer) {
-            try {
-                ui.lyricTimer.Stop();
-                if (ui.lyricTickToken.value)
-                    ui.lyricTimer.Tick(ui.lyricTickToken);
-            } catch (...) {
-            }
-            ui.lyricTimer = nullptr;
-        }
-        if (ui.marqueeStoryboard) {
-            try { ui.marqueeStoryboard.Stop(); } catch (...) {}
-            ui.marqueeStoryboard = nullptr;
-        }
-        if (ui.popupWaveStoryboard) {
-            try { ui.popupWaveStoryboard.Stop(); } catch (...) {}
-            ui.popupWaveStoryboard = nullptr;
-        }
-        ui.popupWaveRunning = false;
-        if (ui.flyout) {
-            try { ui.flyout.Hide(); } catch (...) {}
-            ui.flyout = nullptr;
-        }
-        RemoveWidgetFromParent(ui.playerBorder);
-        RemoveWidgetFromParent(ui.lyricsBorder);
-        ui.loadedRevokers.clear();
+        DestroyTaskbarUi(ui);
     }
     store.instances.clear();
 }
@@ -7102,27 +7443,46 @@ void RefreshUiOnCurrentThread() {
         return;
     }
 
+    // Forget taskbars that are gone (monitor unplugged).
+    auto& store = GetThreadUiStorage();
+    std::erase_if(store.instances, [](auto& entry) {
+        if (IsWindow(entry.first)) return false;
+        DestroyTaskbarUi(entry.second);
+        return true;
+    });
+
     EnumThreadWindows(
         GetCurrentThreadId(),
         [](HWND hWnd, LPARAM) -> BOOL {
             WCHAR cls[32]{};
             if (!GetClassNameW(hWnd, cls, ARRAYSIZE(cls))) return TRUE;
-            if (_wcsicmp(cls, L"Shell_TrayWnd") == 0) {
-                if (auto xr = GetTaskbarXamlRoot(hWnd)) {
-                    EnsureTaskbarUiCreated(hWnd, false, xr);
+            // This runs inside window messages and dispatcher calls, where an
+            // exception would take Explorer down.
+            try {
+                if (_wcsicmp(cls, L"Shell_TrayWnd") == 0) {
+                    if (auto xr = GetTaskbarXamlRoot(hWnd)) {
+                        EnsureTaskbarUiCreated(hWnd, false, xr);
+                    }
+                } else if (_wcsicmp(cls, L"Shell_SecondaryTrayWnd") == 0) {
+                    if (auto xr = GetSecondaryTaskbarXamlRoot(hWnd)) {
+                        EnsureTaskbarUiCreated(hWnd, true, xr);
+                    }
                 }
-            } else if (_wcsicmp(cls, L"Shell_SecondaryTrayWnd") == 0) {
-                if (auto xr = GetSecondaryTaskbarXamlRoot(hWnd)) {
-                    EnsureTaskbarUiCreated(hWnd, true, xr);
-                }
+            } catch (...) {
+                Wh_Log(L"Better Media Player: Creating UI failed 0x%08X",
+                       winrt::to_hresult());
             }
             return TRUE;
         },
         0);
 
-    auto& store = GetThreadUiStorage();
     for (auto& [hwnd, ui] : store.instances) {
-        RefreshSingleUi(ui);
+        try {
+            RefreshSingleUi(ui);
+        } catch (...) {
+            Wh_Log(L"Better Media Player: Refreshing UI failed 0x%08X",
+                   winrt::to_hresult());
+        }
     }
 }
 
@@ -7134,14 +7494,16 @@ void QueueRefreshOnCurrentThread() {
         RefreshUiOnCurrentThread();
         return;
     }
-    store.applyQueued = true;
-    dq.TryEnqueue([]() {
-        auto& st = GetThreadUiStorage();
-        st.applyQueued = false;
-        if (!g_unloading.load(std::memory_order_acquire)) {
-            RefreshUiOnCurrentThread();
-        }
-    });
+    // Stays false if the queue is shutting down and refuses the call.
+    try {
+        store.applyQueued = dq.TryEnqueue(Tracked([]() {
+            GetThreadUiStorage().applyQueued = false;
+            if (!g_unloading.load(std::memory_order_acquire)) {
+                RefreshUiOnCurrentThread();
+            }
+        }));
+    } catch (...) {
+    }
 }
 
 // ============================================================================
@@ -7309,14 +7671,18 @@ bool HookTaskbarDllSymbols() {
 }
 
 void TryHookTaskbarViewModule(HMODULE module) {
-    if (!module || g_taskbarViewDllLoaded.load(std::memory_order_acquire))
+    // Deliberately no lock: when its symbol cache has no entry (e.g. after a
+    // Windows update), the engine loads its symbol DLLs with LoadLibraryExW,
+    // which re-enters our hook on this very thread.
+    if (!module || g_unloading.load(std::memory_order_acquire) ||
+        GetTaskbarViewModuleHandle() != module ||
+        g_taskbarViewDllLoaded.exchange(true)) {
         return;
-    std::lock_guard<std::mutex> lock(g_hookMutex);
-    if (g_taskbarViewDllLoaded.load(std::memory_order_relaxed)) return;
-    if (GetTaskbarViewModuleHandle() != module) return;
+    }
     if (HookTaskbarViewDllSymbols(module)) {
         Wh_ApplyHookOperations();
-        g_taskbarViewDllLoaded.store(true, std::memory_order_release);
+    } else {
+        Wh_Log(L"Better Media Player: Failed to hook the taskbar view module");
     }
 }
 
@@ -7325,10 +7691,14 @@ LoadLibraryExW_t LoadLibraryExW_Original = nullptr;
 HMODULE WINAPI LoadLibraryExW_Hook(LPCWSTR lpLibFileName,
                                    HANDLE hFile,
                                    DWORD dwFlags) {
+    CallbackInFlightScope inFlight;
     HMODULE m = LoadLibraryExW_Original(lpLibFileName, hFile, dwFlags);
+    // Callers read the error code even after a successful call.
+    const DWORD lastError = GetLastError();
     if (m && !g_taskbarViewDllLoaded.load(std::memory_order_acquire)) {
         TryHookTaskbarViewModule(m);
     }
+    SetLastError(lastError);
     return m;
 }
 
@@ -7430,6 +7800,21 @@ void LoadSettings() {
 
 BOOL Wh_ModInit() {
     Wh_Log(L"Better Media Player: Wh_ModInit");
+
+    // The DLL can still be loaded from an earlier run (see Wh_ModUninit).
+    // Threads of that run must be gone before the state is reset.
+    for (int i = 0; g_modThreads.load(std::memory_order_acquire) > 0; i++) {
+        if (i >= 200) {
+            Wh_Log(L"Better Media Player: The previous run is still stopping");
+            return FALSE;
+        }
+        Sleep(50);
+    }
+    g_unloading.store(false);
+    g_unloadIncomplete.store(false);
+    g_taskbarViewDllLoaded.store(false);
+    g_backendStarted.store(false);
+
     LoadSettings();
 
     g_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -7445,7 +7830,6 @@ BOOL Wh_ModInit() {
     }
 
     if (HMODULE taskbarViewModule = GetTaskbarViewModuleHandle()) {
-        std::lock_guard<std::mutex> lock(g_hookMutex);
         if (!HookTaskbarViewDllSymbols(taskbarViewModule)) return FALSE;
         g_taskbarViewDllLoaded.store(true, std::memory_order_release);
     } else if (HMODULE kb = GetModuleHandleW(L"kernelbase.dll")) {
@@ -7495,6 +7879,8 @@ void Wh_ModUninit() {
            GetTickCount64() < deadline) {
         Sleep(15);
     }
+    // The hooks are gone. Undo whatever one of them still set up meanwhile.
+    ApplyToAllTaskbars();
     const bool tasksPending =
         g_backgroundTasks.load(std::memory_order_acquire) > 0;
     const bool callbacksPending =
@@ -7502,13 +7888,23 @@ void Wh_ModUninit() {
 
     // Nothing enqueues anymore; flush what is already queued on the taskbar
     // threads, then drop the dispatcher references.
-    const bool drained = DrainTaskbarDispatchers();
+    bool drained = DrainTaskbarDispatchers();
+
+    // XAML releases the widgets' event handlers with a delay (a popup only
+    // after its closing animation): wait until it holds none of them anymore.
+    while (g_liveCallbacks.load(std::memory_order_acquire) > 0 &&
+           GetTickCount64() < deadline) {
+        Sleep(15);
+    }
+    const int liveCallbacks = g_liveCallbacks.load(std::memory_order_acquire);
+    // The last one may still be returning on a taskbar thread.
+    drained = DrainTaskbarDispatchers() && drained;
     ClearAllDispatchTargets();
 
-    if (callbacksPending || !drained) {
+    if (callbacksPending || liveCallbacks > 0 || !drained) {
         Wh_Log(L"Better Media Player: Unload not quiescent (callbacks=%d "
-               L"drained=%d), keeping the module loaded",
-               callbacksPending ? 1 : 0, drained ? 1 : 0);
+               L"live=%d drained=%d), keeping the module loaded",
+               callbacksPending ? 1 : 0, liveCallbacks, drained ? 1 : 0);
         PinThisModule();
         return;
     }
@@ -7527,7 +7923,16 @@ void Wh_ModUninit() {
 
 void Wh_ModSettingsChanged() {
     Wh_Log(L"Better Media Player: Wh_ModSettingsChanged");
+    auto lyricsOptions = [] {
+        Settings s = GetSettingsSnapshot();
+        return std::make_tuple(s.enableLyrics, s.lyricsOnlineLookup,
+                               s.enableNeteaseLyrics, s.preferRomanizedLyrics,
+                               s.musixmatchToken);
+    };
+    const auto lyricsBefore = lyricsOptions();
     LoadSettings();
+    // Also for the song that is playing now, not only for the next one.
+    if (lyricsOptions() != lyricsBefore) RefetchLyricsForCurrentTrack();
     SyncBrowserBridgeWithSettings();
 
     {

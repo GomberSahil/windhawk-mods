@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Better Media Player - YouTube Music Bridge
 // @namespace    https://github.com/windhawk-mods/better-media-player
-// @version      1.0.0
+// @version      1.0.1
 // @description  Pushes live YouTube Music Up Next Queue and lyrics to the Better Media Player Windhawk mod on 127.0.0.1:29741
 // @match        https://music.youtube.com/*
 // @grant        GM_xmlhttpRequest
@@ -13,6 +13,9 @@
 
   const BRIDGE_URL = 'http://127.0.0.1:29741/ytm';
   let lastPayloadHash = '';
+  // The lyrics on the page and the track they appeared for.
+  let pageLyrics = '';
+  let pageLyricsTrack = '';
 
   function parseDurationText(str) {
     if (!str) return 0;
@@ -46,7 +49,7 @@
 
   function readVisibleLyrics() {
     // 1. Timed lyrics if YT Music renders synced lines
-    const timedNodes = document.querySelectorAll('ytmusic-timed-lyrics-renderer .lyrics-line, ytmusic-element-renderer [data-time-ms]');
+    const timedNodes = document.querySelectorAll('ytmusic-player-page ytmusic-timed-lyrics-renderer .lyrics-line, ytmusic-player-page ytmusic-element-renderer [data-time-ms]');
     if (timedNodes && timedNodes.length > 0) {
       const out = [];
       timedNodes.forEach((el) => {
@@ -58,9 +61,12 @@
       if (out.length > 0) return out;
     }
 
-    // 2. Plain LyricFind / Musixmatch description shelf when Lyrics tab is loaded
-    const shelf = document.querySelector('ytmusic-description-shelf-renderer .description');
-    if (shelf && shelf.textContent) {
+    // 2. Plain LyricFind / Musixmatch description shelf when Lyrics tab is loaded.
+    // Artist pages, album pages and the Related tab show descriptions in the same element.
+    const shelves = document.querySelectorAll('ytmusic-player-page ytmusic-description-shelf-renderer .description');
+    for (const shelf of shelves) {
+      const tab = shelf.closest('[page-type]');
+      if (tab && !tab.getAttribute('page-type').includes('LYRICS')) continue;
       const lines = shelf.textContent
         .split('\n')
         .map((l) => l.trim())
@@ -69,6 +75,19 @@
       if (lines.length > 2) return lines;
     }
     return [];
+  }
+
+  // The page keeps the lyrics of the previous song until its Lyrics tab loads again,
+  // so lyrics only count for the track they first appeared with.
+  function readLyricsOf(track) {
+    const lines = readVisibleLyrics();
+    if (!lines.length) return lines;
+    const text = JSON.stringify(lines);
+    if (text !== pageLyrics) {
+      pageLyrics = text;
+      pageLyricsTrack = track;
+    }
+    return pageLyricsTrack === track ? lines : [];
   }
 
   function handleBridgeCommand(cmd) {
@@ -119,7 +138,7 @@
       position: isFinite(video.currentTime) ? video.currentTime : 0,
       duration,
       queue: readQueue(),
-      lyrics: readVisibleLyrics(),
+      lyrics: readLyricsOf(title + '\n' + artist),
     };
 
     const json = JSON.stringify(payload);
@@ -127,6 +146,10 @@
     if (json === lastPayloadHash) return;
     lastPayloadHash = json;
 
+    // Not delivered (the mod was not running yet): send it again next time.
+    const resend = () => {
+      lastPayloadHash = '';
+    };
     GM_xmlhttpRequest({
       method: 'POST',
       url: BRIDGE_URL,
@@ -140,6 +163,8 @@
           } catch (_) {}
         }
       },
+      onerror: resend,
+      ontimeout: resend,
     });
   }
 

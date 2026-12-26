@@ -22,7 +22,7 @@ A lightweight, event-driven Windows 11 taskbar media player and synced lyrics ba
   - **VLC Media Player** (`vlc.exe`): automatic window & title detection + `WM_APPCOMMAND` controls out of the box, plus full seekbar, live time, and playlist queue when VLC's Web interface (`127.0.0.1:8080`) is enabled.
   - **MPC-HC / K-Lite Codec Pack / MPC-BE** (`mpc-hc64.exe`, `mpc-hc.exe`, `mpc-be64.exe`): automatic detection, status-bar time/state reading, `WM_COMMAND` controls out of the box, plus full seekbar & folder/playlist queue when MPC-HC's Web interface is enabled.
 - **Synced Lyrics (YouTube Music & Local Files)**:
-  - Smart YouTube Music title/channel normalization with **LRCLIB** synced LRC lookup and in-memory caching.
+  - Smart YouTube Music title/channel normalization with **LRCLIB** synced LRC lookup and in-memory caching, and YouTube Music's own lyrics (LyricFind / Musixmatch) and NetEase as further sources.
   - Automatic local `.lrc` / `.srt` sidecar file loading for local VLC / MPC-HC media files.
   - Hindi and Punjabi lyrics in English letters (Hinglish): a romanized version when there is one, else converted automatically (can be turned off).
   - Optional YouTube Music companion userscript (`ytm-bridge.user.js`) over `127.0.0.1` for live **Up Next Queue** and YouTube Music's own lyrics when available.
@@ -108,9 +108,15 @@ A lightweight, event-driven Windows 11 taskbar media player and synced lyrics ba
 - lyricsOnlineLookup: true
   $name: Fetch synced lyrics online (LRCLIB)
   $description: Looks up synced LRC lyrics on lrclib.net for the current track.
+- youtubeMusicLyrics: true
+  $name: YouTube Music lyrics (LyricFind / Musixmatch)
+  $description: >-
+    Also looks for the lyrics that YouTube Music shows, when LRCLIB has no synced
+    match in the preferred script. Works for songs from any player and needs no
+    account. This is an unofficial interface, so it may stop working some day.
 - neteaseLyricsMode: auto
   $name: Fallback lyrics lookup (NetEase Cloud Music)
-  $description: Queries NetEase Cloud Music when LRCLIB has no synced match in the preferred script.
+  $description: Queries NetEase Cloud Music when the services above have no synced match in the preferred script.
   $options:
   - auto: Enabled (recommended)
   - off: Disabled
@@ -304,6 +310,7 @@ struct Settings {
 
     bool enableLyrics = true;
     bool lyricsOnlineLookup = true;
+    bool youtubeMusicLyrics = true;
     bool enableNeteaseLyrics = true;
     bool preferRomanizedLyrics = true;
     bool convertLyrics = true;
@@ -686,6 +693,17 @@ struct JsonValue {
         return v->boolVal;
     }
 };
+
+// All values with this key, at any depth.
+void CollectJson(JsonValue const& value,
+                 std::string const& key,
+                 std::vector<const JsonValue*>& out) {
+    for (auto const& item : value.arrVal) CollectJson(item, key, out);
+    for (auto const& [name, item] : value.objVal) {
+        if (name == key) out.push_back(&item);
+        CollectJson(item, key, out);
+    }
+}
 
 class JsonParser {
 public:
@@ -1483,7 +1501,8 @@ HttpResponse HttpGet(std::wstring_view host,
                      std::wstring_view path,
                      bool useHttps,
                      int timeoutMs = 4000,
-                     std::wstring_view extraHeaders = L"") {
+                     std::wstring_view extraHeaders = L"",
+                     std::string const& postBody = {}) {
     HttpResponse resp;
     if (g_unloading.load(std::memory_order_acquire)) return resp;
 
@@ -1511,7 +1530,8 @@ HttpResponse HttpGet(std::wstring_view host,
     DWORD flags = useHttps ? WINHTTP_FLAG_SECURE : 0;
     std::wstring pathStr(path);
     HINTERNET hRequest = WinHttpOpenRequest(
-        hConnect, L"GET", pathStr.c_str(), nullptr, WINHTTP_NO_REFERER,
+        hConnect, postBody.empty() ? L"GET" : L"POST", pathStr.c_str(), nullptr,
+        WINHTTP_NO_REFERER,
         WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
     if (!hRequest) {
         if (host != L"127.0.0.1") {
@@ -1535,8 +1555,11 @@ HttpResponse HttpGet(std::wstring_view host,
                                    : hdrCopy.c_str();
     DWORD hdrLen = hdrCopy.empty() ? 0 : (DWORD)hdrCopy.size();
 
-    if (WinHttpSendRequest(hRequest, hdrs, hdrLen, WINHTTP_NO_REQUEST_DATA, 0,
-                           0, 0) &&
+    const DWORD bodyLen = (DWORD)postBody.size();
+    if (WinHttpSendRequest(hRequest, hdrs, hdrLen,
+                           bodyLen ? (LPVOID)postBody.data()
+                                   : WINHTTP_NO_REQUEST_DATA,
+                           bodyLen, bodyLen, 0) &&
         WinHttpReceiveResponse(hRequest, nullptr)) {
         DWORD statusCode = 0;
         DWORD statusSize = sizeof(statusCode);
@@ -1568,7 +1591,7 @@ HttpResponse HttpGet(std::wstring_view host,
             if (resp.body.size() > 6 * 1024 * 1024) break;
         }
     } else if (host != L"127.0.0.1") {
-        Wh_Log(L"Better Media Player: HTTP GET %s failed err=%lu",
+        Wh_Log(L"Better Media Player: HTTP request to %s failed err=%lu",
                hostStr.c_str(), GetLastError());
     }
 
@@ -1955,8 +1978,17 @@ bool ArtistMatchesQuery(std::wstring_view queryArtist,
     if (TrimWide(queryArtist).empty() && queryTitle.empty()) return true;
     auto queryKeys = MatchKeys(queryArtist);
     if (shares(names(queryArtist), MatchKeys(candArtist))) return true;
-    for (auto& k : MatchKeys(queryTitle)) queryKeys.push_back(std::move(k));
-    return shares(names(candArtist), queryKeys);
+    auto candNames = names(candArtist);
+    if (shares(candNames, queryKeys)) return true;
+    // A title that is nothing but this name is the name of the song: "Breezy"
+    // is not by the duo "Coco & Breezy".
+    auto titleKeys = MatchKeys(queryTitle);
+    std::erase_if(candNames, [&](std::vector<std::wstring> const& name) {
+        return std::all_of(titleKeys.begin(), titleKeys.end(),
+                           [&](auto const& k) { return HasKey(name, k); });
+    });
+    for (auto& k : titleKeys) queryKeys.push_back(std::move(k));
+    return shares(candNames, queryKeys);
 }
 
 // 3: same title. 2: the query contains the whole candidate title plus words of
@@ -1981,17 +2013,18 @@ int TitleMatchScore(std::wstring_view queryTitle,
     auto qAll = MatchKeys(queryTitle);
     auto cAll = MatchKeys(candTitle);
     // Another version (remix, slowed...) has its own timing: weak match only.
+    int best = 3;
     for (auto* v : {L"remix", L"slowed", L"reverb", L"lofi", L"live", L"cover",
                     L"acoustic", L"unplugged", L"mashup", L"sped", L"karaoke",
                     L"instrumental"}) {
         std::wstring key = MatchKey(v);
-        if (HasKey(cAll, key) && !HasKey(qAll, key)) return 1;
+        if (HasKey(cAll, key) && !HasKey(qAll, key)) best = 1;
     }
     int missingInCand = 0, missingInQuery = 0;
     for (auto const& k : q) missingInCand += !HasKey(cAll, k);
     for (auto const& k : c) missingInQuery += !HasKey(qAll, k);
-    if (!missingInCand && !missingInQuery) return 3;
-    if (!missingInQuery) return 2;
+    if (!missingInCand && !missingInQuery) return best;
+    if (!missingInQuery) return std::min(best, 2);
     if (!missingInCand) return 1;
     return (missingInCand == 1 && missingInQuery == 1 && q.size() >= 4 &&
             c.size() >= 4)
@@ -2581,9 +2614,13 @@ bool IsConfidentMatch(LyricsCandidate const& c, double durationSec) {
 
 bool HasConfidentSynced(std::vector<LyricsCandidate> const& pool,
                         double durationSec,
-                        bool romanizedOnly = false) {
+                        bool romanizedOnly = false,
+                        double maxLengthDiff = 35.0) {
     for (auto const& c : pool) {
+        const bool known = durationSec > 15.0 && c.durationSec > 15.0;
         if (c.synced && IsConfidentMatch(c, durationSec) &&
+            (!known ||
+             std::abs(c.durationSec - durationSec) <= maxLengthDiff) &&
             !(romanizedOnly && IsNativeScript(c.lines))) {
             return true;
         }
@@ -2687,6 +2724,190 @@ bool FetchLyricsFromLrclib(std::wstring const& cleanTitle,
     }
     if (!HasConfidentSynced(pool, durationSec)) trySearch(effectiveTitle);
     return anyHttpOk;
+}
+
+// The lyrics that YouTube Music shows (licensed from LyricFind and Musixmatch),
+// read the way its own web and Android apps do, without an account.
+bool FetchLyricsFromYouTubeMusic(std::wstring const& effectiveArtist,
+                                 std::wstring const& effectiveTitle,
+                                 LyricQuery const& lyricQuery,
+                                 std::vector<LyricsCandidate>& pool,
+                                 std::set<std::wstring>& seenIds) {
+    bool answered = false;
+    // `fields` names the part of the answer that is needed; a whole one is up
+    // to 100 times larger.
+    auto request = [&](const wchar_t* endpoint, bool androidApp,
+                       std::string const& params, const wchar_t* fields) {
+        std::string body =
+            std::string("{\"context\":{\"client\":{\"clientName\":\"") +
+            (androidApp ? "ANDROID_MUSIC\",\"clientVersion\":\"7.21.50"
+                        : "WEB_REMIX\",\"clientVersion\":\"1.20250310.01.00") +
+            "\",\"hl\":\"en\"}}," + params + "}";
+        auto http = HttpGet(
+            L"music.youtube.com", INTERNET_DEFAULT_HTTPS_PORT,
+            std::wstring(L"/youtubei/v1/") + endpoint + L"?prettyPrint=false",
+            true, 6000,
+            std::wstring(L"Content-Type: application/json\r\n"
+                         L"X-Goog-FieldMask: ") + fields,
+            body);
+        std::optional<JsonValue> json;
+        if (http.statusCode == 200) {
+            answered = true;
+            json = JsonParser(http.body).Parse();
+        } else {
+            Wh_Log(L"Better Media Player: YouTube Music %s status=%d", endpoint,
+                   http.statusCode);
+        }
+        return json ? std::move(*json) : JsonValue{};
+    };
+    auto all = [](JsonValue const& json, const char* key) {
+        std::vector<const JsonValue*> out;
+        CollectJson(json, key, out);
+        return out;
+    };
+    auto textOf = [&](JsonValue const& json) {
+        std::string text;
+        for (auto const* run : all(json, "text")) {
+            if (run->type == JsonValue::String) text += run->strVal;
+        }
+        return Utf8ToWide(text);
+    };
+
+    std::string search;
+    for (char c : WideToUtf8(NormalizeSearchQuery(effectiveArtist + L" " +
+                                                  effectiveTitle))) {
+        if (c == '"' || c == '\\') search.push_back('\\');
+        if ((unsigned char)c >= 0x20) search.push_back(c);
+    }
+    if (search.empty()) return false;
+    auto lookup = [&](bool videos) {
+        auto results = request(
+            L"search", false,
+            std::string("\"params\":\"") +
+                (videos ? "EgWKAQIQAWoMEA4QChADEAQQCRAF"
+                        : "EgWKAQIIAWoMEA4QChADEAQQCRAF") +
+                "\",\"query\":\"" + search + "\"",
+            L"contents.tabbedSearchResultsRenderer.tabs.tabRenderer.content."
+            L"sectionListRenderer.contents.musicShelfRenderer.contents."
+            L"musicResponsiveListItemRenderer(playlistItemData,flexColumns."
+            L"musicResponsiveListItemFlexColumnRenderer.text.runs.text)");
+
+        struct Hit {
+            std::string videoId;
+            LyricsCandidate song;  // Without lyrics so far.
+            double diff = 0.0;
+        };
+        std::vector<Hit> hits;
+        for (auto const* item : all(results, "musicResponsiveListItemRenderer")) {
+            auto const* id = item->Get("playlistItemData");
+            auto const* columns = item->Get("flexColumns");
+            if (!id || !columns || columns->arrVal.size() < 2) continue;
+            Hit hit;
+            hit.videoId = id->GetString("videoId");
+            hit.song.trackName = textOf(columns->arrVal[0]);
+            // "Artist • Album • 3:03" or "Artist • 5M views • 3:03"
+            const std::wstring details = textOf(columns->arrVal[1]);
+            const size_t first = details.find(L" • "), last = details.rfind(L" • ");
+            if (hit.videoId.empty() || first == std::wstring::npos) continue;
+            hit.song.artistName = details.substr(0, first);
+            std::wstringstream length(details.substr(last + 3));
+            for (std::wstring part; std::getline(length, part, L':');) {
+                hit.song.durationSec =
+                    hit.song.durationSec * 60.0 + wcstod(part.c_str(), nullptr);
+            }
+            hit.song.titleScore =
+                TitleMatchScore(lyricQuery.title, hit.song.trackName,
+                                lyricQuery.artist, hit.song.artistName);
+            hit.song.artistMatched = ArtistMatchesQuery(
+                lyricQuery.artist, hit.song.artistName, lyricQuery.title);
+            if (!hit.song.titleScore ||
+                !IsConfidentMatch(hit.song, lyricQuery.durationSec)) {
+                continue;
+            }
+            hit.diff = lyricQuery.durationSec > 15.0
+                           ? std::abs(hit.song.durationSec - lyricQuery.durationSec)
+                           : 0.0;
+            if (videos && hit.diff > 3.0) continue;
+            hits.push_back(std::move(hit));
+        }
+        std::stable_sort(hits.begin(), hits.end(), [](Hit const& a, Hit const& b) {
+            if (a.song.titleScore != b.song.titleScore) {
+                return a.song.titleScore > b.song.titleScore;
+            }
+            return a.diff < b.diff;
+        });
+        if (hits.size() > 2) hits.resize(2);
+
+        for (auto const& hit : hits) {
+            // The id of the "Lyrics" tab of this song.
+            auto tabs = request(
+                L"next", false,
+                "\"isAudioOnly\":true,\"videoId\":\"" + hit.videoId + "\"",
+                L"contents.singleColumnMusicWatchNextResultsRenderer.tabbedRenderer."
+                L"watchNextTabbedResultsRenderer.tabs.tabRenderer.endpoint."
+                L"browseEndpoint.browseId");
+            std::string page;
+            for (auto const* id : all(tabs, "browseId")) {
+                if (id->strVal.starts_with("MPLY")) page = id->strVal;
+            }
+            if (page.empty()) continue;
+            page = "\"browseId\":\"" + page + "\"";
+
+            std::wstring synced, plain, provider;
+            auto timed = request(L"browse", true, page,
+                                 L"contents.elementRenderer.newElement.type."
+                                 L"componentType.model.timedLyricsModel.lyricsData");
+            for (auto const* list : all(timed, "timedLyricsData")) {
+                for (auto const& line : list->arrVal) {
+                    const std::wstring words =
+                        Utf8ToWide(line.GetString("lyricLine"));
+                    plain += words + L"\n";
+                    // Lyrics of a video have no times.
+                    auto const* range = line.Get("cueRange");
+                    if (!range) continue;
+                    const int ms = (int)range->GetDouble("startTimeMilliseconds");
+                    wchar_t stamp[32];
+                    swprintf_s(stamp, L"[%02d:%02d.%03d]", ms / 60000,
+                               ms / 1000 % 60, ms % 1000);
+                    synced += stamp + words + L"\n";
+                }
+            }
+            for (auto const* text : all(timed, "sourceMessage")) {
+                provider = Utf8ToWide(text->strVal);
+            }
+            if (plain.empty()) {
+                auto shelf = request(L"browse", false, page,
+                                     L"contents.sectionListRenderer.contents."
+                                     L"musicDescriptionShelfRenderer(description,"
+                                     L"footer)");
+                for (auto const* text : all(shelf, "description")) {
+                    plain = textOf(*text);
+                }
+                for (auto const* text : all(shelf, "footer")) {
+                    provider = textOf(*text);
+                }
+            }
+            // "Source: LyricFind"
+            if (size_t colon = provider.find(L": "); colon != std::wstring::npos) {
+                provider = provider.substr(colon + 2);
+            }
+            AppendLyricsCandidate(
+                pool, seenIds, hit.song.trackName, hit.song.artistName,
+                hit.song.durationSec, synced, plain,
+                provider.empty() ? L"YT Music" : L"YT Music / " + provider,
+                lyricQuery);
+            if (!synced.empty() && hit.diff <= 3.0) break;
+        }
+    };
+    lookup(false);
+    // Some songs are there as a video only.
+    if (!g_unloading.load() &&
+        std::none_of(pool.begin(), pool.end(), [&](LyricsCandidate const& c) {
+            return IsConfidentMatch(c, lyricQuery.durationSec);
+        })) {
+        lookup(true);
+    }
+    return answered;
 }
 
 bool FetchLyricsFromNetease(std::wstring const& effectiveArtist,
@@ -3021,6 +3242,14 @@ CachedLyrics LookupLyricsOnline(std::wstring const& title,
         }
     }
     query.durationSec = currentDuration();
+    if (s.youtubeMusicLyrics && !g_unloading.load() &&
+        !HasConfidentSynced(pool, query.durationSec, s.preferRomanizedLyrics,
+                            3.0)) {
+        if (FetchLyricsFromYouTubeMusic(effectiveArtist, effectiveTitle, query,
+                                        pool, seenIds)) {
+            anyRemoteOk = true;
+        }
+    }
     if (s.enableNeteaseLyrics && !g_unloading.load() &&
         !HasConfidentSynced(pool, query.durationSec,
                             s.preferRomanizedLyrics)) {
@@ -3173,6 +3402,7 @@ void TriggerLyricsFetchAsync(std::wstring const& trackKey,
             // No service answered (offline, or just woken from sleep): try
             // again a little later while the same track is playing.
             const bool usesNetwork = s.lyricsOnlineLookup ||
+                                     s.youtubeMusicLyrics ||
                                      s.enableNeteaseLyrics ||
                                      !s.musixmatchToken.empty();
             for (DWORD retryDelayMs : {15000, 60000, 0}) {
@@ -8201,6 +8431,7 @@ void LoadSettings() {
 
     next.enableLyrics = Wh_GetIntSetting(L"enableLyrics") != 0;
     next.lyricsOnlineLookup = Wh_GetIntSetting(L"lyricsOnlineLookup") != 0;
+    next.youtubeMusicLyrics = Wh_GetIntSetting(L"youtubeMusicLyrics") != 0;
     next.enableNeteaseLyrics = (getStr(L"neteaseLyricsMode") != L"off");
     next.preferRomanizedLyrics = (getStr(L"lyricsScript") != L"original");
     next.convertLyrics = next.preferRomanizedLyrics &&
@@ -8371,7 +8602,8 @@ void Wh_ModSettingsChanged() {
     auto lyricsOptions = [] {
         Settings s = GetSettingsSnapshot();
         return std::make_tuple(s.enableLyrics, s.lyricsOnlineLookup,
-                               s.enableNeteaseLyrics, s.preferRomanizedLyrics,
+                               s.youtubeMusicLyrics, s.enableNeteaseLyrics,
+                               s.preferRomanizedLyrics,
                                s.convertLyrics,
                                s.musixmatchToken);
     };

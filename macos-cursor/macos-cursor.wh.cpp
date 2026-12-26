@@ -2444,6 +2444,12 @@ class MacOsCursorController {
 
 constexpr WCHAR kWindowClassName[] = L"WindhawkMacOsCursorHost_" WH_MOD_ID;
 
+// Display and settings changes come in bursts, and as broadcasts whose sender
+// (often Explorer) waits for every window to answer. Rebuilding the cursors
+// can take a while, so it happens once, shortly after the last message.
+constexpr UINT_PTR kEnvironmentTimerId = 1;
+constexpr UINT kEnvironmentDelayMs = 250;
+
 HANDLE g_workerThread = nullptr;
 HANDLE g_workerReadyEvent = nullptr;
 HWND g_workerHwnd = nullptr;
@@ -2476,9 +2482,8 @@ LRESULT CALLBACK WorkerWindowProc(HWND hwnd,
         case WM_DISPLAYCHANGE:
         case WM_DPICHANGED:
             if (g_controller && !s_inEnvChange) {
-                s_inEnvChange = true;
-                g_controller->OnEnvironmentChanged();
-                s_inEnvChange = false;
+                SetTimer(hwnd, kEnvironmentTimerId, kEnvironmentDelayMs,
+                         nullptr);
             }
             break;
 
@@ -2490,9 +2495,20 @@ LRESULT CALLBACK WorkerWindowProc(HWND hwnd,
                        0 ||
                    wcscmp(reinterpret_cast<PCWSTR>(lParam),
                           L"Control Panel\\Cursors") == 0)))) {
-                s_inEnvChange = true;
-                g_controller->OnEnvironmentChanged();
-                s_inEnvChange = false;
+                SetTimer(hwnd, kEnvironmentTimerId, kEnvironmentDelayMs,
+                         nullptr);
+            }
+            break;
+
+        case WM_TIMER:
+            if (wParam == kEnvironmentTimerId) {
+                KillTimer(hwnd, kEnvironmentTimerId);
+                if (g_controller) {
+                    s_inEnvChange = true;
+                    g_controller->OnEnvironmentChanged();
+                    s_inEnvChange = false;
+                }
+                return 0;
             }
             break;
 

@@ -24,7 +24,7 @@ A lightweight, event-driven Windows 11 taskbar media player and synced lyrics ba
 - **Synced Lyrics (YouTube Music & Local Files)**:
   - Smart YouTube Music title/channel normalization with **LRCLIB** synced LRC lookup and in-memory caching.
   - Automatic local `.lrc` / `.srt` sidecar file loading for local VLC / MPC-HC media files.
-  - Hindi and Punjabi lyrics in English letters (Hinglish): a romanized version when there is one, else converted automatically.
+  - Hindi and Punjabi lyrics in English letters (Hinglish): a romanized version when there is one, else converted automatically (can be turned off).
   - Optional YouTube Music companion userscript (`ytm-bridge.user.js`) over `127.0.0.1` for live **Up Next Queue** and YouTube Music's own lyrics when available.
 - **Clickable & Draggable Lyrics**:
   - **Drag right** on the taskbar lyrics bar to step to the **previous line** and seek the song there; **drag left** to step to the **next line**.
@@ -118,12 +118,16 @@ A lightweight, event-driven Windows 11 taskbar media player and synced lyrics ba
   $name: Preferred lyrics script
   $description: >-
     For songs in Hindi, Punjabi and other languages with their own script.
-    Hindi and Punjabi lyrics that nobody wrote in English letters are converted
-    automatically; the original stays available in the lyrics popup. For other
-    languages the other script is used when the preferred one is not available.
+    The other script is used when the preferred one is not available.
   $options:
   - romanized: English letters (Hinglish / romanized)
   - original: Original script
+- convertLyrics: true
+  $name: Convert Hindi and Punjabi lyrics to English letters
+  $description: >-
+    When nobody wrote a romanized version of a song, its lyrics are converted
+    automatically. The original stays available in the lyrics popup. Has no
+    effect when the original script is preferred.
 - musixmatchToken: ""
   $name: Musixmatch user token (optional)
   $description: >-
@@ -302,6 +306,7 @@ struct Settings {
     bool lyricsOnlineLookup = true;
     bool enableNeteaseLyrics = true;
     bool preferRomanizedLyrics = true;
+    bool convertLyrics = true;
     std::wstring musixmatchToken;
     bool lyricsDragSeek = true;
     int lyricsDragThresholdPx = 32;
@@ -2968,7 +2973,6 @@ CachedLyrics FinalizeLyricsCandidates(std::vector<LyricsCandidate> pool,
         res.source = res.candidates[0].source;
         res.lines = res.candidates[0].lines;
     }
-    if (preferRomanized) AddConvertedLyrics(res);
     return res;
 }
 
@@ -3025,8 +3029,10 @@ CachedLyrics LookupLyricsOnline(std::wstring const& title,
             anyRemoteOk = true;
         }
     }
-    return FinalizeLyricsCandidates(std::move(pool), query.durationSec,
-                                    s.preferRomanizedLyrics);
+    auto result = FinalizeLyricsCandidates(std::move(pool), query.durationSec,
+                                           s.preferRomanizedLyrics);
+    if (s.convertLyrics) AddConvertedLyrics(result);
+    return result;
 }
 
 // Whether lyrics read from the YouTube Music page are shown instead of the ones
@@ -3148,7 +3154,7 @@ void TriggerLyricsFetchAsync(std::wstring const& trackKey,
         if (!filePath.empty()) {
             if (auto local = TryLoadSidecarLyrics(filePath)) {
                 result = std::move(*local);
-                if (s.preferRomanizedLyrics) AddConvertedLyrics(result);
+                if (s.convertLyrics) AddConvertedLyrics(result);
             }
         }
         bool anyRemoteOk = false;
@@ -3602,8 +3608,7 @@ void HandleBridgeHttpClient(SOCKET client, BridgeStopFlag const& stop) {
             // The page reports every 2 seconds: only a change is an update.
             const Settings s = GetSettingsSnapshot();
             const bool nativeLyrics = IsNativeScript(next.lyrics);
-            const bool convert =
-                s.preferRomanizedLyrics && HasIndicScript(next.lyrics);
+            const bool convert = s.convertLyrics && HasIndicScript(next.lyrics);
             if (convert) ConvertToEnglishLetters(next.lyrics);
             bool updated = false;
             {
@@ -8198,6 +8203,8 @@ void LoadSettings() {
     next.lyricsOnlineLookup = Wh_GetIntSetting(L"lyricsOnlineLookup") != 0;
     next.enableNeteaseLyrics = (getStr(L"neteaseLyricsMode") != L"off");
     next.preferRomanizedLyrics = (getStr(L"lyricsScript") != L"original");
+    next.convertLyrics = next.preferRomanizedLyrics &&
+                         Wh_GetIntSetting(L"convertLyrics") != 0;
     next.musixmatchToken = TrimWide(getStr(L"musixmatchToken"));
     next.lyricsDragSeek = Wh_GetIntSetting(L"lyricsDragSeek") != 0;
     next.lyricsDragThresholdPx =
@@ -8365,6 +8372,7 @@ void Wh_ModSettingsChanged() {
         Settings s = GetSettingsSnapshot();
         return std::make_tuple(s.enableLyrics, s.lyricsOnlineLookup,
                                s.enableNeteaseLyrics, s.preferRomanizedLyrics,
+                               s.convertLyrics,
                                s.musixmatchToken);
     };
     const auto lyricsBefore = lyricsOptions();

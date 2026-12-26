@@ -150,11 +150,41 @@ struct Settings {
 
 Settings g_settings;
 std::mutex g_settingsMutex;
-std::mutex g_hookMutex;
 
 std::atomic<bool> g_taskbarViewDllLoaded{false};
 std::atomic<bool> g_unloading{false};
 std::atomic<bool> g_colorAnimationHooked{false};
+std::atomic<int> g_loadLibraryCallsInFlight{0};
+
+// Live copies of all lambdas handed to Windows (event handlers, property
+// callbacks, queued dispatcher calls). Their code is in this DLL, so the DLL
+// must stay mapped until the last copy is destroyed.
+std::atomic<int> g_liveCallbacks{0};
+
+struct CallbackRef {
+    CallbackRef() { g_liveCallbacks.fetch_add(1, std::memory_order_acq_rel); }
+    CallbackRef(CallbackRef const&) : CallbackRef() {}
+    CallbackRef& operator=(CallbackRef const&) = default;
+    ~CallbackRef() { g_liveCallbacks.fetch_sub(1, std::memory_order_acq_rel); }
+};
+
+// Wraps a lambda that is given to Windows, so Wh_ModUninit can wait for it.
+template <typename F>
+auto Tracked(F fn) {
+    return [ref = CallbackRef{}, fn = std::move(fn)](auto&&... args) {
+        return fn(std::forward<decltype(args)>(args)...);
+    };
+}
+
+struct ScopedFlag {
+    explicit ScopedFlag(bool& flag) : flag_(flag) { flag_ = true; }
+    ~ScopedFlag() { flag_ = false; }
+    ScopedFlag(ScopedFlag const&) = delete;
+    ScopedFlag& operator=(ScopedFlag const&) = delete;
+
+   private:
+    bool& flag_;
+};
 
 // Tracked per taskbar UI thread to guarantee single-threaded XAML/WinRT access
 // and avoid COM releases during DLL_PROCESS_DETACH.
@@ -202,6 +232,9 @@ struct ThreadXamlState {
     bool hasCachedBorderBrush = false;
 
     bool applyQueued = false;
+
+    DispatcherTimer retryTimer{nullptr};
+    winrt::event_token retryTimerToken{};
 };
 
 // Never let thread_local WinRT destructors run during process shutdown/detach.
@@ -441,6 +474,8 @@ winrt::Windows::UI::Color TransformLogoColor(
 // Forward declarations.
 void ApplySettingsOnCurrentThread();
 void QueueApplyOnCurrentThread();
+void ScheduleDelayedApply();
+void StopUiSettingsTracking(ThreadXamlState& state);
 
 void EnsureUiSettingsTracked() {
     auto& state = GetThreadXamlState();
@@ -457,29 +492,21 @@ void EnsureUiSettingsTracked() {
     try {
         state.uiSettings = ViewManagement::UISettings();
 
-        state.colorValuesChangedToken = state.uiSettings.ColorValuesChanged(
-            [dispatcherQueue](auto&&, auto&&) {
-                dispatcherQueue.TryEnqueue([] {
-                    if (!g_unloading.load(std::memory_order_acquire)) {
-                        QueueApplyOnCurrentThread();
-                    }
-                });
-            });
-
+        // Both events are raised on background threads.
+        auto onChanged = [dispatcherQueue](auto&&, auto&&) {
+            if (g_unloading.load(std::memory_order_acquire)) {
+                return;
+            }
+            dispatcherQueue.TryEnqueue(
+                Tracked([] { QueueApplyOnCurrentThread(); }));
+        };
+        state.colorValuesChangedToken =
+            state.uiSettings.ColorValuesChanged(Tracked(onChanged));
         state.advancedEffectsChangedToken =
-            state.uiSettings.AdvancedEffectsEnabledChanged(
-                [dispatcherQueue](auto&&, auto&&) {
-                    dispatcherQueue.TryEnqueue([] {
-                        if (!g_unloading.load(std::memory_order_acquire)) {
-                            QueueApplyOnCurrentThread();
-                        }
-                    });
-                });
+            state.uiSettings.AdvancedEffectsEnabledChanged(Tracked(onChanged));
     } catch (winrt::hresult_error const& ex) {
         Wh_Log(L"EnsureUiSettingsTracked error 0x%08X", ex.code());
-        state.uiSettings = nullptr;
-        state.colorValuesChangedToken = {};
-        state.advancedEffectsChangedToken = {};
+        StopUiSettingsTracking(state);
     }
 }
 
@@ -653,12 +680,8 @@ constexpr int kInsertKeyFrameVtableIndex = 8;
 constexpr int kInsertKeyFrameWithEasingFunctionVtableIndex = 9;
 
 void EnsureColorKeyFrameAnimationHooked(UIElement const& element) {
-    if (g_colorAnimationHooked.load(std::memory_order_acquire)) {
-        return;
-    }
-
-    std::lock_guard<std::mutex> lock(g_hookMutex);
-    if (g_colorAnimationHooked.load(std::memory_order_relaxed)) {
+    if (g_unloading.load(std::memory_order_acquire) ||
+        g_colorAnimationHooked.exchange(true)) {
         return;
     }
 
@@ -682,8 +705,8 @@ void EnsureColorKeyFrameAnimationHooked(UIElement const& element) {
             &IColorKeyFrameAnimation_InsertKeyFrameWithEasingFunction_Original);
 
         Wh_ApplyHookOperations();
-        g_colorAnimationHooked.store(true, std::memory_order_release);
     } catch (winrt::hresult_error const& ex) {
+        g_colorAnimationHooked.store(false);
         Wh_Log(L"EnsureColorKeyFrameAnimationHooked error 0x%08X", ex.code());
     }
 }
@@ -853,7 +876,7 @@ TrackedRect* FindOrAddTrackedFill(Shapes::Rectangle const& rect) {
     winrt::weak_ref<Shapes::Rectangle> weakRect = rect;
     entry.fillChangedToken = rect.RegisterPropertyChangedCallback(
         Shapes::Shape::FillProperty(),
-        [weakRect](DependencyObject const&, DependencyProperty const&) {
+        Tracked([weakRect](DependencyObject const&, DependencyProperty const&) {
             if (g_unloading.load(std::memory_order_acquire)) {
                 return;
             }
@@ -903,6 +926,9 @@ TrackedRect* FindOrAddTrackedFill(Shapes::Rectangle const& rect) {
             } else {
                 found->burstCount++;
                 if (found->burstCount > 20) {
+                    // Something else keeps changing it: try again when it calms
+                    // down, so the native fill does not stay visible.
+                    ScheduleDelayedApply();
                     return;
                 }
             }
@@ -913,8 +939,7 @@ TrackedRect* FindOrAddTrackedFill(Shapes::Rectangle const& rect) {
                 return;
             }
 
-            found->reapplyQueued = true;
-            dq.TryEnqueue([weakRect]() {
+            found->reapplyQueued = dq.TryEnqueue(Tracked([weakRect]() {
                 if (g_unloading.load(std::memory_order_acquire)) {
                     return;
                 }
@@ -948,16 +973,14 @@ TrackedRect* FindOrAddTrackedFill(Shapes::Rectangle const& rect) {
                                                     curSettings.taskbarOpacity);
                     auto brush = GetOrCreateBackgroundBrush(targetColor);
 
-                    tracked->isApplying = true;
+                    ScopedFlag applying(tracked->isApplying);
                     liveRect.Fill(brush);
                     tracked->appliedValue = brush;
-                    tracked->isApplying = false;
                 } catch (winrt::hresult_error const& ex) {
-                    tracked->isApplying = false;
                     Wh_Log(L"Fill reapply error 0x%08X", ex.code());
                 }
-            });
-        });
+            }));
+        }));
 
     return &entry;
 }
@@ -1007,8 +1030,7 @@ TrackedStrokeRect* FindOrAddTrackedStroke(Shapes::Rectangle const& rect) {
         if (!dq) {
             return;
         }
-        found->reapplyQueued = true;
-        dq.TryEnqueue([weakRect]() {
+        found->reapplyQueued = dq.TryEnqueue(Tracked([weakRect]() {
             if (g_unloading.load(std::memory_order_acquire)) {
                 return;
             }
@@ -1026,13 +1048,13 @@ TrackedStrokeRect* FindOrAddTrackedStroke(Shapes::Rectangle const& rect) {
                 }
             }
             QueueApplyOnCurrentThread();
-        });
+        }));
     };
 
     entry.visibilityChangedToken = rect.RegisterPropertyChangedCallback(
-        UIElement::VisibilityProperty(), onChanged);
+        UIElement::VisibilityProperty(), Tracked(onChanged));
     entry.fillChangedToken = rect.RegisterPropertyChangedCallback(
-        Shapes::Shape::FillProperty(), onChanged);
+        Shapes::Shape::FillProperty(), Tracked(onChanged));
 
     return &entry;
 }
@@ -1166,12 +1188,10 @@ void ApplyBackgroundRectStyle(Shapes::Rectangle const& fillRect,
             return;
         }
 
-        entry->isApplying = true;
+        ScopedFlag applying(entry->isApplying);
         fillRect.Fill(brush);
         entry->appliedValue = brush;
-        entry->isApplying = false;
     } catch (winrt::hresult_error const& ex) {
-        entry->isApplying = false;
         Wh_Log(L"ApplyBackgroundRectStyle error 0x%08X", ex.code());
     }
 }
@@ -1204,8 +1224,9 @@ void ApplyBorderRectStyle(Shapes::Rectangle const& strokeRect,
         return;
     }
 
+    ScopedFlag applying(entry->isApplying);
+
     if (settings.taskbarBorderMode == BorderMode::Hidden) {
-        entry->isApplying = true;
         if (entry->modifiedFill && entry->hasOriginalFill &&
             entry->appliedFill) {
             auto cur = strokeRect.ReadLocalValue(Shapes::Shape::FillProperty());
@@ -1228,12 +1249,10 @@ void ApplyBorderRectStyle(Shapes::Rectangle const& strokeRect,
         if (strokeRect.Visibility() != Visibility::Collapsed) {
             strokeRect.Visibility(Visibility::Collapsed);
         }
-        entry->isApplying = false;
         return;
     }
 
     // BorderMode::Custom
-    entry->isApplying = true;
     if (entry->modifiedVisibility && entry->originalVisibility.has_value()) {
         strokeRect.Visibility(*entry->originalVisibility);
         entry->modifiedVisibility = false;
@@ -1252,7 +1271,6 @@ void ApplyBorderRectStyle(Shapes::Rectangle const& strokeRect,
     }
     entry->appliedFill = borderBrush;
     entry->modifiedFill = true;
-    entry->isApplying = false;
 }
 
 void ApplyTaskbarBackgroundElement(FrameworkElement const& taskbarBg,
@@ -1560,6 +1578,37 @@ bool RunFromWindowThread(HWND hWnd,
     return true;
 }
 
+void StopRetryTimer(ThreadXamlState& state) {
+    if (!state.retryTimer) {
+        return;
+    }
+    try {
+        state.retryTimer.Stop();
+        state.retryTimer.Tick(state.retryTimerToken);
+    } catch (winrt::hresult_error const&) {
+    }
+    state.retryTimer = nullptr;
+    state.retryTimerToken = {};
+}
+
+// Applies everything once more after a short pause (one-shot, restartable).
+void ScheduleDelayedApply() {
+    auto& state = GetThreadXamlState();
+    if (!state.retryTimer) {
+        DispatcherTimer timer;
+        timer.Interval(std::chrono::milliseconds(400));
+        state.retryTimerToken = timer.Tick(Tracked([](auto&&, auto&&) {
+            auto& st = GetThreadXamlState();
+            if (st.retryTimer) {
+                st.retryTimer.Stop();
+            }
+            QueueApplyOnCurrentThread();
+        }));
+        state.retryTimer = timer;
+    }
+    state.retryTimer.Start();
+}
+
 void CleanupThreadState() {
     if (!t_xamlState.has_value()) {
         return;
@@ -1568,6 +1617,7 @@ void CleanupThreadState() {
     auto& state = *t_xamlState;
     state.pendingLoadedRevokers.clear();
     StopUiSettingsTracking(state);
+    StopRetryTimer(state);
 
     for (auto& fill : state.backgroundFills) {
         RestoreTrackedFill(fill);
@@ -1587,34 +1637,41 @@ void CleanupThreadState() {
 }
 
 void ApplySettingsOnCurrentThread() {
-    auto& state = GetThreadXamlState();
-    if (g_unloading.load(std::memory_order_acquire)) {
-        state.pendingLoadedRevokers.clear();
-        StopUiSettingsTracking(state);
-    } else {
-        EnsureUiSettingsTracked();
-    }
+    // Called from window messages and dispatcher calls, where an exception
+    // would take Explorer down.
+    try {
+        auto& state = GetThreadXamlState();
+        if (g_unloading.load(std::memory_order_acquire)) {
+            state.pendingLoadedRevokers.clear();
+            StopUiSettingsTracking(state);
+        } else {
+            EnsureUiSettingsTracked();
+        }
 
-    EnumThreadWindows(
-        GetCurrentThreadId(),
-        [](HWND hWnd, LPARAM) -> BOOL {
-            WCHAR cls[32]{};
-            if (!GetClassName(hWnd, cls, ARRAYSIZE(cls))) {
+        EnumThreadWindows(
+            GetCurrentThreadId(),
+            [](HWND hWnd, LPARAM) -> BOOL {
+                WCHAR cls[32]{};
+                if (!GetClassName(hWnd, cls, ARRAYSIZE(cls))) {
+                    return TRUE;
+                }
+
+                if (_wcsicmp(cls, L"Shell_TrayWnd") == 0) {
+                    if (XamlRoot xamlRoot = GetTaskbarXamlRoot(hWnd)) {
+                        ApplyStyleToXamlRoot(xamlRoot, /*isSecondary=*/false);
+                    }
+                } else if (_wcsicmp(cls, L"Shell_SecondaryTrayWnd") == 0) {
+                    if (XamlRoot xamlRoot = GetSecondaryTaskbarXamlRoot(hWnd)) {
+                        ApplyStyleToXamlRoot(xamlRoot, /*isSecondary=*/true);
+                    }
+                }
                 return TRUE;
-            }
-
-            if (_wcsicmp(cls, L"Shell_TrayWnd") == 0) {
-                if (XamlRoot xamlRoot = GetTaskbarXamlRoot(hWnd)) {
-                    ApplyStyleToXamlRoot(xamlRoot, /*isSecondary=*/false);
-                }
-            } else if (_wcsicmp(cls, L"Shell_SecondaryTrayWnd") == 0) {
-                if (XamlRoot xamlRoot = GetSecondaryTaskbarXamlRoot(hWnd)) {
-                    ApplyStyleToXamlRoot(xamlRoot, /*isSecondary=*/true);
-                }
-            }
-            return TRUE;
-        },
-        0);
+            },
+            0);
+    } catch (...) {
+        Wh_Log(L"ApplySettingsOnCurrentThread error 0x%08X",
+               winrt::to_hresult());
+    }
 
     if (g_unloading.load(std::memory_order_acquire)) {
         CleanupThreadState();
@@ -1627,23 +1684,26 @@ void QueueApplyOnCurrentThread() {
         return;
     }
 
-    auto dq = winrt::Windows::System::DispatcherQueue::GetForCurrentThread();
-    if (!dq) {
-        ApplySettingsOnCurrentThread();
-        return;
-    }
-
-    state.applyQueued = true;
-    dq.TryEnqueue([]() {
-        auto& st = GetThreadXamlState();
-        st.applyQueued = false;
-        if (!g_unloading.load(std::memory_order_acquire)) {
+    try {
+        auto dq = winrt::Windows::System::DispatcherQueue::GetForCurrentThread();
+        if (!dq) {
             ApplySettingsOnCurrentThread();
+            return;
         }
-    });
+
+        // Stays false if the queue is shutting down and refuses the call.
+        state.applyQueued = dq.TryEnqueue(Tracked([]() {
+            GetThreadXamlState().applyQueued = false;
+            if (!g_unloading.load(std::memory_order_acquire)) {
+                ApplySettingsOnCurrentThread();
+            }
+        }));
+    } catch (winrt::hresult_error const& ex) {
+        Wh_Log(L"QueueApplyOnCurrentThread error 0x%08X", ex.code());
+    }
 }
 
-void ApplySettingsToAllTaskbars() {
+void RunOnTaskbarThreads(RunFromWindowThreadProc_t proc) {
     struct ThreadWindow {
         DWORD threadId;
         HWND hWnd;
@@ -1682,9 +1742,12 @@ void ApplySettingsToAllTaskbars() {
         reinterpret_cast<LPARAM>(&targets));
 
     for (auto const& target : targets) {
-        RunFromWindowThread(
-            target.hWnd, [](void*) { ApplySettingsOnCurrentThread(); }, nullptr);
+        RunFromWindowThread(target.hWnd, proc, nullptr);
     }
+}
+
+void ApplySettingsToAllTaskbars() {
+    RunOnTaskbarThreads([](void*) { ApplySettingsOnCurrentThread(); });
 }
 
 // ============================================================================
@@ -1716,19 +1779,19 @@ void ApplyOnceLoaded(FrameworkElement const& element,
 
     *revokerIt = element.Loaded(
         winrt::auto_revoke,
-        [revokerIt, onLoaded = std::move(onLoaded)](
-            winrt::Windows::Foundation::IInspectable const& sender,
-            RoutedEventArgs const&) {
+        Tracked([revokerIt, onLoaded = std::move(onLoaded)](
+                    winrt::Windows::Foundation::IInspectable const& sender,
+                    RoutedEventArgs const&) {
+            // Erasing the revoker may destroy this lambda: use copies after it.
+            auto callback = onLoaded;
+            auto el = sender.try_as<FrameworkElement>();
             if (t_xamlState.has_value()) {
                 t_xamlState->pendingLoadedRevokers.erase(revokerIt);
             }
-            if (g_unloading.load(std::memory_order_acquire)) {
-                return;
+            if (el && !g_unloading.load(std::memory_order_acquire)) {
+                callback(el);
             }
-            if (auto el = sender.try_as<FrameworkElement>()) {
-                onLoaded(el);
-            }
-        });
+        }));
 }
 
 using ExperienceToggleButton_UpdateVisualStates_t = void(WINAPI*)(void* pThis);
@@ -1772,34 +1835,41 @@ ExperienceToggleButton_InitializeAnimatedVisualPlayer_Hook(void* pThis) {
         return;
     }
 
-    EnsureUiSettingsTracked();
+    try {
+        EnsureUiSettingsTracked();
 
-    if (auto icon = FindStartButtonIcon(startButton)) {
-        auto applyIconForButton = [](FrameworkElement const& iconEl) {
-            Settings settings = GetSettingsSnapshot();
-            if (!settings.logoEnabled) {
-                return;
+        if (auto icon = FindStartButtonIcon(startButton)) {
+            auto applyIconForButton = [](FrameworkElement const& iconEl) {
+                Settings settings = GetSettingsSnapshot();
+                if (!settings.logoEnabled) {
+                    return;
+                }
+                bool customize = settings.styleSecondaryTaskbars ||
+                                 !IsSecondaryTaskbarElement(iconEl);
+                ApplyIconColors(iconEl, customize);
+            };
+
+            if (!Hosting::ElementCompositionPreview::GetElementChildVisual(
+                    icon)) {
+                ApplyOnceLoaded(icon, applyIconForButton);
+            } else {
+                applyIconForButton(icon);
             }
-            bool customize = settings.styleSecondaryTaskbars ||
-                             !IsSecondaryTaskbarElement(iconEl);
-            ApplyIconColors(iconEl, customize);
-        };
-
-        if (!Hosting::ElementCompositionPreview::GetElementChildVisual(icon)) {
-            ApplyOnceLoaded(icon, applyIconForButton);
-        } else {
-            applyIconForButton(icon);
         }
-    }
 
-    // Also ensure this taskbar's XamlRoot background gets styled when a new
-    // primary or secondary taskbar appears (e.g., monitor plug-in / DPI change).
-    if (!startButton.IsLoaded()) {
-        ApplyOnceLoaded(startButton, [](FrameworkElement const&) {
+        // Also ensure this taskbar's XamlRoot background gets styled when a new
+        // primary or secondary taskbar appears (e.g., monitor plug-in / DPI
+        // change).
+        if (!startButton.IsLoaded()) {
+            ApplyOnceLoaded(startButton, [](FrameworkElement const&) {
+                QueueApplyOnCurrentThread();
+            });
+        } else {
             QueueApplyOnCurrentThread();
-        });
-    } else {
-        QueueApplyOnCurrentThread();
+        }
+    } catch (winrt::hresult_error const& ex) {
+        // Nothing may be thrown into Taskbar.View.dll.
+        Wh_Log(L"InitializeAnimatedVisualPlayer error 0x%08X", ex.code());
     }
 }
 
@@ -1939,21 +2009,19 @@ HMODULE GetTaskbarViewModuleHandle() {
 }
 
 void TryHookTaskbarViewModule(HMODULE module) {
-    if (!module || g_taskbarViewDllLoaded.load(std::memory_order_acquire)) {
-        return;
-    }
-
-    std::lock_guard<std::mutex> lock(g_hookMutex);
-    if (g_taskbarViewDllLoaded.load(std::memory_order_relaxed)) {
-        return;
-    }
-    if (GetTaskbarViewModuleHandle() != module) {
+    // Deliberately no lock: when its symbol cache has no entry (e.g. after a
+    // Windows update), the engine loads its symbol DLLs with LoadLibraryExW,
+    // which re-enters our hook on this very thread.
+    if (!module || g_unloading.load(std::memory_order_acquire) ||
+        GetTaskbarViewModuleHandle() != module ||
+        g_taskbarViewDllLoaded.exchange(true)) {
         return;
     }
 
     if (HookTaskbarViewDllSymbols(module)) {
         Wh_ApplyHookOperations();
-        g_taskbarViewDllLoaded.store(true, std::memory_order_release);
+    } else {
+        Wh_Log(L"Failed to hook the taskbar view module");
     }
 }
 
@@ -1963,10 +2031,15 @@ LoadLibraryExW_t LoadLibraryExW_Original = nullptr;
 HMODULE WINAPI LoadLibraryExW_Hook(LPCWSTR lpLibFileName,
                                    HANDLE hFile,
                                    DWORD dwFlags) {
+    g_loadLibraryCallsInFlight.fetch_add(1, std::memory_order_acq_rel);
     HMODULE module = LoadLibraryExW_Original(lpLibFileName, hFile, dwFlags);
+    // Callers read the error code even after a successful call.
+    const DWORD lastError = GetLastError();
     if (module && !g_taskbarViewDllLoaded.load(std::memory_order_acquire)) {
         TryHookTaskbarViewModule(module);
     }
+    SetLastError(lastError);
+    g_loadLibraryCallsInFlight.fetch_sub(1, std::memory_order_acq_rel);
     return module;
 }
 
@@ -2038,6 +2111,11 @@ void LoadSettings() {
 BOOL Wh_ModInit() {
     Wh_Log(L"Better Taskbar: Wh_ModInit");
 
+    // The DLL can still be loaded from an earlier run (see Wh_ModUninit).
+    g_unloading.store(false);
+    g_taskbarViewDllLoaded.store(false);
+    g_colorAnimationHooked.store(false);
+
     LoadSettings();
 
     if (!HookTaskbarDllSymbols()) {
@@ -2045,7 +2123,6 @@ BOOL Wh_ModInit() {
     }
 
     if (HMODULE taskbarViewModule = GetTaskbarViewModuleHandle()) {
-        std::lock_guard<std::mutex> lock(g_hookMutex);
         if (!HookTaskbarViewDllSymbols(taskbarViewModule)) {
             return FALSE;
         }
@@ -2084,6 +2161,39 @@ void Wh_ModBeforeUninit() {
 
     g_unloading.store(true, std::memory_order_release);
     ApplySettingsToAllTaskbars();
+}
+
+void Wh_ModUninit() {
+    Wh_Log(L"Better Taskbar: Wh_ModUninit");
+
+    // The hooks are gone. Undo whatever one of them still set up meanwhile.
+    ApplySettingsToAllTaskbars();
+
+    // Wait until Windows holds none of our callbacks anymore. The ones already
+    // queued on the taskbar thread return at once while unloading.
+    auto pending = [] {
+        return g_liveCallbacks.load(std::memory_order_acquire) > 0 ||
+               g_loadLibraryCallsInFlight.load(std::memory_order_acquire) > 0;
+    };
+    const ULONGLONG deadline = GetTickCount64() + 5000;
+    while (pending() && GetTickCount64() < deadline) {
+        Sleep(10);
+    }
+
+    if (pending()) {
+        // Unmapping the DLL now would crash Explorer: leave it loaded.
+        Wh_Log(L"Better Taskbar: %d callbacks still held, keeping the DLL",
+               g_liveCallbacks.load());
+        HMODULE self = nullptr;
+        GetModuleHandleEx(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                              GET_MODULE_HANDLE_EX_FLAG_PIN,
+                          reinterpret_cast<LPCWSTR>(&g_unloading), &self);
+        return;
+    }
+
+    // The last callback may still be returning: let its thread get past it.
+    RunOnTaskbarThreads([](void*) {});
+    Sleep(50);
 }
 
 void Wh_ModSettingsChanged() {
